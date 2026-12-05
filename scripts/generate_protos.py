@@ -86,7 +86,7 @@ def _cache_is_valid(meta: TwsapiMeta) -> bool:
     if not meta.version_file.is_file():
         return False
     raw = meta.version_file.read_text(encoding="utf-8").strip()
-    return raw == f"API_Version={meta.dotted_version}"
+    return archive.marker_matches(raw, meta.dotted_version)
 
 
 def _fetch_and_extract(meta: TwsapiMeta) -> None:
@@ -132,7 +132,7 @@ def _run_protoc(source_dir: Path) -> None:
     # script run without it.
     from grpc_tools import protoc  # noqa: PLC0415
 
-    proto_files = sorted(str(p) for p in source_dir.glob("*.proto"))
+    proto_files = sorted([str(p) for p in source_dir.glob("*.proto")])
     args = [
         "protoc",
         f"--proto_path={source_dir}",

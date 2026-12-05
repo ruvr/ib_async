@@ -56,6 +56,7 @@ from ib_async.objects import (
     EmptyT,
     Execution,
     ExecutionFilter,
+    FamilyCode,
     Fill,
     HistogramData,
     HistoricalNews,
@@ -80,6 +81,7 @@ from ib_async.objects import (
     ScanDataList,
     ScannerSubscription,
     SmartComponent,
+    SoftDollarTier,
     TagValue,
     TimedOutRequest,
     TradeLogEntry,
@@ -101,6 +103,12 @@ from ib_async.wrapper import RequestError, Wrapper
 
 if TYPE_CHECKING:
     from ib_async._pb.ConfigResponse_pb2 import ConfigResponse
+    from ib_async._pb.UpdateConfigResponse_pb2 import UpdateConfigResponse
+
+# What reqHistoricalTicks answers: one kind of tick, by whatToShow.
+HistoricalTicks = (
+    list[HistoricalTick] | list[HistoricalTickBidAsk] | list[HistoricalTickLast]
+)
 
 
 def _tagValueList(options: Sequence[TagValue]) -> list[TagValue]:
@@ -224,7 +232,9 @@ def _optionSearches(underlying: Contract, months: Sequence[str]) -> list[Contrac
         raise ValueError(
             "reqOptionStrikes needs at least one month, YYYYMM or YYYYMMDD"
         )
-    if not all(isinstance(m, str) and m.isdigit() and len(m) in (6, 8) for m in months):
+    if not all(
+        [isinstance(m, str) and m.isdigit() and len(m) in (6, 8) for m in months]
+    ):
         raise ValueError(f"months are YYYYMM or YYYYMMDD strings, not {months!r}")
     if secType == "FOP" and not underlying.exchange:
         raise ValueError("a future's options need the future's exchange, such as CME")
@@ -302,10 +312,25 @@ class IB(Generic[EmptyT]):
           blocking request to finish before raising ``asyncio.TimeoutError``.
           The default value of 0 will wait indefinitely.
           Note: This timeout is not used for the ``*Async`` methods.
+          A request on a request id ends when IBKR answers or refuses it.
+          The following requests have no request id, so no error can end
+          them: :meth:`reqCurrentTime`, :meth:`reqAccountUpdates`,
+          :meth:`reqOpenOrders`, :meth:`reqAllOpenOrders`,
+          :meth:`reqCompletedOrders`, :meth:`reqPositions`,
+          :meth:`reqMktDepthExchanges`, :meth:`reqScannerParameters`,
+          :meth:`reqNewsProviders`, :meth:`reqCurrentTimeInMillisAsync`
+          and :meth:`reqFamilyCodesAsync`. If IBKR never answers, the wait
+          ends only at this timeout, at a timeout around the ``*Async``
+          call, or at a disconnect. The last two have no blocking form, so
+          only a timeout around the call bounds them. At connect, the
+          connect ``timeout`` bounds the ones connect sends, unless it is
+          0 or None. :meth:`reqMarketRule` and :meth:`requestFA` have no
+          request id either, and time out on their own.
         RaiseRequestErrors (bool):
           Specifies the behaviour when certain API requests fail:
 
-          * :data:`False`: Silently return an empty result;
+          * :data:`False`: Silently return the request's empty result: an
+            empty list, or None for a request that answers one object;
           * :data:`True`: Raise a :class:`.RequestError`.
         MaxSyncedSubAccounts (int): Do not use sub-account updates
           if the number of sub-accounts exceeds this number (50 by default).
@@ -877,7 +902,7 @@ class IB(Generic[EmptyT]):
 
             self.waitOnUpdate(endTime - time.time() if timeout else 0)
 
-    def setTimeout(self, timeout: float = 60):
+    def setTimeout(self, timeout: float = 60) -> None:
         """
         Set a timeout for receiving messages from TWS/IBG, emitting
         ``timeoutEvent`` if there is no incoming data for too long.
@@ -1060,9 +1085,21 @@ class IB(Generic[EmptyT]):
 
     def ticker(self, contract: Contract) -> Ticker[EmptyT] | None:
         """
-        Get ticker of the given contract. It must have been requested before
-        with reqMktData with the same contract object. The ticker may not be
-        ready yet if called directly after :meth:`.reqMktData`.
+        The live Ticker of the instrument, or None if no stream feeds it.
+
+        The streams on one instrument (:meth:`reqMktData`,
+        :meth:`reqTickByTickData`, :meth:`reqMktDepth`) share a Ticker
+        while any of them runs. When one ends and others go on, the
+        fields only it filled are cleared. When the last ends (a cancel,
+        an error that ends it, a disconnect), the Ticker ends: its
+        ``updateEvent`` is done, it keeps its last values for whoever
+        holds it, and the next stream for the instrument gets a new
+        Ticker. Snapshots have Tickers of their own and are not found
+        here.
+
+        Any qualified Contract for the instrument finds it (by conId; a bag
+        by its legs in their order). The Ticker may not be ready yet if
+        called directly after :meth:`.reqMktData`.
 
         Args:
             contract: Contract to get ticker for.
@@ -1070,7 +1107,7 @@ class IB(Generic[EmptyT]):
         return self.wrapper.subscriptions.ticker_for_contract(contract)
 
     def tickers(self) -> list[Ticker[EmptyT]]:
-        """Get a list of all tickers."""
+        """The live Tickers: those a stream feeds (see :meth:`ticker`)."""
         return self.wrapper.subscriptions.pooled_tickers()
 
     def pendingTickers(self) -> list[Ticker[EmptyT]]:
@@ -1086,8 +1123,10 @@ class IB(Generic[EmptyT]):
             sub.bars for sub in self.wrapper.subscriptions.subs_of_type(RealTimeBarsSub)
         ]
         result.extend(
-            sub.bars
-            for sub in self.wrapper.subscriptions.subs_of_type(HistoricalBarsSub)
+            [
+                sub.bars
+                for sub in self.wrapper.subscriptions.subs_of_type(HistoricalBarsSub)
+            ]
         )
         return result
 
@@ -1281,6 +1320,11 @@ class IB(Generic[EmptyT]):
         Args:
             contract: Contract to use for order.
             order: The order to be placed.
+
+        Raises:
+            ValueError: ``includeEarly`` or ``conditionsIncludeEarly`` is
+                set and TWS / IB Gateway is older than 10.53, which has no
+                field for them. Nothing is sent.
         """
         orderId = order.orderId or self.client.getReqId()
         self.client.placeOrder(orderId, contract, order)
@@ -1331,8 +1375,8 @@ class IB(Generic[EmptyT]):
                 ignored if ``orderCancel`` is also supplied.
             orderCancel: Full ``OrderCancel`` envelope carrying CME
                 tagging fields (``manualOrderCancelTime``,
-                ``extOperator``, ``manualOrderIndicator``). Required
-                for compliant cancels on TWS / IB Gateway >= 192.
+                ``extOperator``, ``manualOrderIndicator``), required
+                for compliant cancels.
         """
         if orderCancel is None and manualCancelOrderTime:
             orderCancel = OrderCancel(manualOrderCancelTime=manualCancelOrderTime)
@@ -1365,7 +1409,7 @@ class IB(Generic[EmptyT]):
 
         return trade
 
-    def reqGlobalCancel(self, orderCancel: OrderCancel | None = None):
+    def reqGlobalCancel(self, orderCancel: OrderCancel | None = None) -> None:
         """
         Cancel all active trades including those placed by other
         clients or TWS/IB gateway.
@@ -1373,8 +1417,8 @@ class IB(Generic[EmptyT]):
         Args:
             orderCancel: Optional ``OrderCancel`` envelope carrying
                 CME-tagging fields (``extOperator``,
-                ``manualOrderIndicator``). Required for compliant
-                global cancels on TWS / IB Gateway >= 192.
+                ``manualOrderIndicator``), required for compliant
+                global cancels.
         """
         self.client.reqGlobalCancel(orderCancel)
         self._logger.info("reqGlobalCancel")
@@ -1387,7 +1431,7 @@ class IB(Generic[EmptyT]):
         """
         return self._run(self.reqCurrentTimeAsync())
 
-    def reqAccountUpdates(self, account: str = ""):
+    def reqAccountUpdates(self, account: str = "") -> None:
         """
         This is called at startup - no need to call again.
 
@@ -1402,7 +1446,7 @@ class IB(Generic[EmptyT]):
         """
         self._run(self.reqAccountUpdatesAsync(account))
 
-    def reqAccountUpdatesMulti(self, account: str = "", modelCode: str = ""):
+    def reqAccountUpdatesMulti(self, account: str = "", modelCode: str = "") -> None:
         """
         It is recommended to use :meth:`.accountValues` instead.
 
@@ -1416,7 +1460,7 @@ class IB(Generic[EmptyT]):
         """
         self._run(self.reqAccountUpdatesMultiAsync(account, modelCode))
 
-    def reqAccountSummary(self):
+    def reqAccountSummary(self) -> None:
         """
         It is recommended to use :meth:`.accountSummary` instead.
 
@@ -1427,7 +1471,7 @@ class IB(Generic[EmptyT]):
         """
         self._run(self.reqAccountSummaryAsync())
 
-    def reqAutoOpenOrders(self, autoBind: bool = True):
+    def reqAutoOpenOrders(self, autoBind: bool = True) -> None:
         """
         Bind manual TWS orders so that they can be managed from this client.
         The clientId must be 0 and the TWS API setting "Use negative numbers
@@ -1607,7 +1651,7 @@ class IB(Generic[EmptyT]):
             self.client.reqPnLSingle(reqId, account, modelCode, conId)
         return pnlSingle
 
-    def cancelPnLSingle(self, account: str, modelCode: str, conId: int):
+    def cancelPnLSingle(self, account: str, modelCode: str, conId: int) -> None:
         """
         Cancel PnLSingle subscription for the given account, modelCode
         and conId.
@@ -1644,7 +1688,7 @@ class IB(Generic[EmptyT]):
         """
         return self._run(self.reqContractDetailsAsync(contract))
 
-    def reqMatchingSymbols(self, pattern: str) -> list[ContractDescription]:
+    def reqMatchingSymbols(self, pattern: str) -> list[ContractDescription] | None:
         """
         Request contract descriptions of contracts that match a pattern.
 
@@ -1659,7 +1703,7 @@ class IB(Generic[EmptyT]):
         """
         return self._run(self.reqMatchingSymbolsAsync(pattern))
 
-    def reqMarketRule(self, marketRuleId: int) -> PriceIncrement:
+    def reqMarketRule(self, marketRuleId: int) -> list[PriceIncrement] | None:
         """
         Request price increments rule.
 
@@ -1714,7 +1758,7 @@ class IB(Generic[EmptyT]):
             )
         return bars
 
-    def cancelRealTimeBars(self, bars: RealTimeBarList):
+    def cancelRealTimeBars(self, bars: RealTimeBarList) -> None:
         """
         Cancel the realtime bars subscription.
 
@@ -1799,7 +1843,7 @@ class IB(Generic[EmptyT]):
             )
         )
 
-    def cancelHistoricalData(self, bars: BarDataList):
+    def cancelHistoricalData(self, bars: BarDataList) -> None:
         """
         Cancel the update subscription for the historical bars.
 
@@ -1883,7 +1927,7 @@ class IB(Generic[EmptyT]):
         useRth: bool,
         ignoreSize: bool = False,
         miscOptions: Sequence[TagValue] = (),
-    ) -> list[HistoricalTick] | list[HistoricalTickBidAsk] | list[HistoricalTickLast]:
+    ) -> HistoricalTicks:
         """
         Request historical ticks. The time resolution of the ticks
         is one second.
@@ -1925,12 +1969,13 @@ class IB(Generic[EmptyT]):
             )
         )
 
-    def reqMarketDataType(self, marketDataType: int):
+    def reqMarketDataType(self, marketDataType: int) -> None:
         """
-        Set the market data type used for :meth:`.reqMktData`.
+        Set the market data type used for :meth:`.reqMktData`. The type
+        IBKR then serves each stream with is ``Ticker.marketDataType``.
 
         Args:
-            marketDataType: One of:
+            marketDataType: A :class:`.MarketDataType`, or its number:
 
                 * 1 = Live
                 * 2 = Frozen
@@ -2021,6 +2066,9 @@ class IB(Generic[EmptyT]):
                 595    ``volumeRate3Min``, ``volumeRate5Min``,
                        ``volumeRate10Min`` (the volume traded in the last
                        3, 5 and 10 minutes)
+                760    ``comboImpliedBid``, ``comboImpliedAsk`` (for a
+                       combo, implied from its legs; TWS / IB Gateway
+                       10.53 and later)
                 =====  ================================================
 
             snapshot: If True then request a one-time snapshot, otherwise
@@ -2029,16 +2077,19 @@ class IB(Generic[EmptyT]):
             mktDataOptions: Unknown
 
         Snapshot vs. streaming Ticker identity:
-            For ``snapshot=False`` the returned Ticker is the shared,
-            per-contract pooled Ticker (the same object returned by
-            :meth:`ticker` and fed by every live stream on the contract).
+            For ``snapshot=False`` the returned Ticker is the one the
+            contract's live streams share (the same object returned by
+            :meth:`ticker` while a stream runs). It ends with the last of
+            them: its ``updateEvent`` is done and it keeps its last values,
+            and a later request gets a new, empty Ticker (see
+            :meth:`ticker`).
             For ``snapshot=True`` the returned Ticker is a *private*,
-            point-in-time object that is not added to that pool: it starts
+            point-in-time object that streams do not share: it starts
             empty and is filled only with this snapshot's ticks, so a read
             immediately after the call sees ``None`` rather than a value
             left over from a prior snapshot. (If a streaming subscription
-            is already live on the contract, that fresh pooled Ticker is
-            returned instead and no new request is issued.)
+            is already live on the contract, its live Ticker is returned
+            instead and no new request is issued.)
 
         Calling again for a subscribed contract:
             While a streaming subscription for the contract is live,
@@ -2046,7 +2097,8 @@ class IB(Generic[EmptyT]):
             sending a new request, even if ``genericTickList`` or
             ``mktDataOptions`` differ. To change them, call
             :meth:`cancelMktData` for the contract first, then subscribe
-            again.
+            again, which returns a new Ticker unless another stream keeps
+            the old one live.
         """
         mktDataOptions = _tagValueList(mktDataOptions)
         # Idempotent re-subscribe: a second call for the same qualified
@@ -2057,8 +2109,8 @@ class IB(Generic[EmptyT]):
         # unqualified one does not have; only a snapshot, with a Ticker of
         # its own, takes an unqualified contract.
         # This also covers ``snapshot=True`` while a stream is live: the
-        # stream keeps the pooled Ticker fresh, so reusing it is safe and
-        # avoids a redundant snapshot request.
+        # stream keeps its Ticker fresh, so reusing it is safe and avoids a
+        # redundant snapshot request.
         existing = self.wrapper.subscriptions.find_market_data_for_contract(
             contract, "mktData"
         )
@@ -2068,8 +2120,8 @@ class IB(Generic[EmptyT]):
         reqId = self.client.getReqId()
         # A snapshot gets a private, unpooled Ticker so a racing read can
         # never observe scalar prices carried over from a prior snapshot of
-        # the same contract. Streaming reuses the pooled Ticker so a single
-        # object reflects every live tick stream.
+        # the same contract. A stream joins the Ticker the contract's live
+        # streams share, or starts a new one if none is live.
         if snapshot:
             ticker = self.wrapper.subscriptions.new_snapshot_ticker(contract)
         else:
@@ -2096,6 +2148,10 @@ class IB(Generic[EmptyT]):
     def cancelMktData(self, contract: Contract) -> bool:
         """
         Unsubscribe from realtime streaming tick data.
+
+        If other streams (tick-by-tick, depth) go on feeding the contract's
+        Ticker, the fields only market data filled are cleared; if this
+        was the last, the Ticker ends (see :meth:`ticker`).
 
         Args:
             contract: The contract of a previously subscribed ticker to unsubscribe.
@@ -2160,7 +2216,8 @@ class IB(Generic[EmptyT]):
 
     def cancelTickByTickData(self, contract: Contract, tickType: str) -> bool:
         """
-        Unsubscribe from tick-by-tick data
+        Unsubscribe from tick-by-tick data. If this was the last stream on
+        the contract's Ticker, the Ticker ends (see :meth:`ticker`).
 
         Args:
             contract: The contract of a previously subscribed ticker to unsubscribe.
@@ -2230,13 +2287,10 @@ class IB(Generic[EmptyT]):
             return existing.ticker  # type: ignore[attr-defined]
 
         reqId = self.client.getReqId()
+        # The book starts empty: a new Ticker has none, and a Ticker that
+        # other streams kept had its book cleared when its last depth
+        # stream ended.
         ticker = self.wrapper.subscriptions.get_or_create_ticker(contract)
-        # Order matters: ``add`` may raise (e.g. if a concurrent caller
-        # somehow registered the same ``(identity, "mktDepth")`` between
-        # the dedup check above and this point). Register the
-        # subscription BEFORE wiping the live shared Ticker's DOM
-        # state so a failed registration does not leave the Ticker
-        # half-cleared.
         with self.wrapper.subscriptions.sending(
             MktDepthSub(
                 reqId=reqId,
@@ -2245,7 +2299,6 @@ class IB(Generic[EmptyT]):
                 isSmartDepth=isSmartDepth,
             )
         ):
-            ticker.dom.clear()
             self.client.reqMktDepth(
                 reqId, contract, numRows, isSmartDepth, mktDepthOptions
             )
@@ -2255,9 +2308,12 @@ class IB(Generic[EmptyT]):
         """
         Unsubscribe from market depth data.
 
+        If other streams go on feeding the contract's Ticker, its book is
+        cleared; if this was the last, the Ticker ends (see :meth:`ticker`).
+
         Args:
-            contract: The exact contract object that was used to
-                subscribe with.
+            contract: The contract subscribed to, or any Contract for the
+                same instrument.
         """
         sub = self.wrapper.subscriptions.find_market_data_for_contract(
             contract, "mktDepth"
@@ -2265,11 +2321,7 @@ class IB(Generic[EmptyT]):
         if sub is None:
             self._logger.error(f"cancelMktDepth: No subscription for {contract}")
             return
-        ticker = sub.ticker  # type: ignore[attr-defined]
         sub.close()  # sends cancelMktDepth(reqId, isSmartDepth)
-        # Clear DOM state on the live Ticker — it is no longer being
-        # updated, so leftover levels would be stale.
-        ticker.dom.clear()
 
     def reqHistogramData(
         self, contract: Contract, useRTH: bool, period: str
@@ -2360,7 +2412,7 @@ class IB(Generic[EmptyT]):
             )
         return dataList
 
-    def cancelScannerSubscription(self, dataList: ScanDataList):
+    def cancelScannerSubscription(self, dataList: ScanDataList) -> None:
         """
         Cancel market data subscription.
 
@@ -2392,9 +2444,10 @@ class IB(Generic[EmptyT]):
         optionPrice: float,
         underPrice: float,
         implVolOptions: Sequence[TagValue] = (),
-    ) -> OptionComputation:
+    ) -> OptionComputation | None:
         """
-        Calculate the volatility given the option price.
+        Calculate the volatility given the option price. Returns None
+        when TWS refuses or does not answer within 4 seconds.
 
         This method is blocking.
 
@@ -2419,9 +2472,10 @@ class IB(Generic[EmptyT]):
         volatility: float,
         underPrice: float,
         optPrcOptions: Sequence[TagValue] = (),
-    ) -> OptionComputation:
+    ) -> OptionComputation | None:
         """
-        Calculate the option price given the volatility.
+        Calculate the option price given the volatility. Returns None
+        when TWS refuses or does not answer within 4 seconds.
 
         This method is blocking.
 
@@ -2518,7 +2572,7 @@ class IB(Generic[EmptyT]):
         manualOrderTime: str = "",
         customerAccount: str = "",
         professionalCustomer: bool = False,
-    ):
+    ) -> None:
         """
         Exercise an options contract.
 
@@ -2634,7 +2688,7 @@ class IB(Generic[EmptyT]):
             )
         )
 
-    def reqNewsBulletins(self, allMessages: bool):
+    def reqNewsBulletins(self, allMessages: bool) -> None:
         """
         Subscribe to IB news bulletins.
 
@@ -2645,11 +2699,11 @@ class IB(Generic[EmptyT]):
         """
         self.client.reqNewsBulletins(allMessages)
 
-    def cancelNewsBulletins(self):
+    def cancelNewsBulletins(self) -> None:
         """Cancel subscription to IB news bulletins."""
         self.client.cancelNewsBulletins()
 
-    def requestFA(self, faDataType: int):
+    def requestFA(self, faDataType: int) -> str | None:
         """
         Request the FA configuration of one data type, as XML.
 
@@ -2670,7 +2724,7 @@ class IB(Generic[EmptyT]):
         """
         return self._run(self.requestFAAsync(faDataType))
 
-    def replaceFA(self, faDataType: int, xml: str):
+    def replaceFA(self, faDataType: int, xml: str) -> None:
         """
         Replaces Financial Advisor's settings.
 
@@ -2681,7 +2735,7 @@ class IB(Generic[EmptyT]):
         reqId = self.client.getReqId()
         self.client.replaceFA(reqId, faDataType, xml)
 
-    def reqWshMetaData(self):
+    def reqWshMetaData(self) -> None:
         """
         Request Wall Street Horizon metadata.
 
@@ -2694,7 +2748,7 @@ class IB(Generic[EmptyT]):
             self.wrapper._wshMetaReqId = reqId
             self.client.reqWshMetaData(reqId)
 
-    def cancelWshMetaData(self):
+    def cancelWshMetaData(self) -> None:
         """Cancel WSH metadata."""
         reqId = self.wrapper._wshMetaReqId
         if not reqId:
@@ -2705,7 +2759,7 @@ class IB(Generic[EmptyT]):
             # its awaiter, if any, is cancelled rather than left waiting
             self.wrapper.requests.withdraw(ReqIdKey(reqId))
 
-    def reqWshEventData(self, data: WshEventData):
+    def reqWshEventData(self, data: WshEventData) -> None:
         """
         Request Wall Street Horizon event data.
 
@@ -2724,7 +2778,7 @@ class IB(Generic[EmptyT]):
             self.wrapper._wshEventReqId = reqId
             self.client.reqWshEventData(reqId, data)
 
-    def cancelWshEventData(self):
+    def cancelWshEventData(self) -> None:
         """Cancel active WSH event data."""
         reqId = self.wrapper._wshEventReqId
         if not reqId:
@@ -2825,11 +2879,7 @@ class IB(Generic[EmptyT]):
             reqs["positions"] = self.reqPositionsAsync
         if not readonly and fetchFields & StartupFetch.ORDERS_OPEN:
             reqs["open orders"] = self._startupOpenOrdersAsync
-        if (
-            not readonly
-            and self.client.serverVersion() >= 150
-            and fetchFields & StartupFetch.ORDERS_COMPLETE
-        ):
+        if not readonly and fetchFields & StartupFetch.ORDERS_COMPLETE:
             reqs["completed orders"] = functools.partial(
                 self.reqCompletedOrdersAsync, False
             )
@@ -2875,7 +2925,7 @@ class IB(Generic[EmptyT]):
 
             reqs = self._startupRequests(fetchFields, readonly, account, accounts)
 
-            # run initializing requests concurrently and log if any times out
+            # run initializing requests concurrently and log any that fails
             tasks = [asyncio.wait_for(send(), timeout) for send in reqs.values()]
             errors = []
             resps = await asyncio.gather(*tasks, return_exceptions=True)
@@ -2887,6 +2937,11 @@ class IB(Generic[EmptyT]):
                     # A request times out only under a limit.
                     assert timeout is not None  # noqa: S101 - narrows for the type checker
                     self._timedOut(name, timeout)
+                elif isinstance(resp, BaseException):
+                    # Such as a RequestError with RaiseRequestErrors.
+                    msg = f"{name} request failed: {resp!r}"
+                    errors.append(msg)
+                    self._logger.error(msg)
 
             # the request for executions must come after all orders are in
             if fetchFields & StartupFetch.EXECUTIONS:
@@ -2898,6 +2953,12 @@ class IB(Generic[EmptyT]):
                     self._logger.error(msg)
                     assert timeout is not None  # noqa: S101 - narrows for the type checker
                     self._timedOut("executions", timeout)
+                except RequestError as error:
+                    # A refusal with RaiseRequestErrors, reported as for
+                    # the requests above.
+                    msg = f"executions request failed: {error!r}"
+                    errors.append(msg)
+                    self._logger.error(msg)
 
             if raiseSyncErrors and len(errors) > 0:
                 raise ConnectionError(errors)
@@ -2974,11 +3035,11 @@ class IB(Generic[EmptyT]):
         """Async sibling of :meth:`reqTickers`.
 
         Each returned Ticker is a *private*, point-in-time snapshot object,
-        not the shared per-contract pooled Ticker: it is filled only with
+        not the Ticker a contract's streams share: it is filled only with
         this call's snapshot ticks, so it never carries scalar prices left
         over from a prior snapshot of the same contract, and it is frozen
         once the snapshot completes. Use ``reqMktData(snapshot=False)`` /
-        :meth:`ticker` for the shared, continuously-updated pooled Ticker.
+        :meth:`ticker` for the live, continuously-updated Ticker.
         """
         # Each contract gets its own snapshot subscription. Snapshot
         # MktDataSubs are registered by reqId only — they are
@@ -3051,20 +3112,14 @@ class IB(Generic[EmptyT]):
         )
 
     def reqCurrentTimeInMillisAsync(self) -> Awaitable[int]:
-        """Return the IB server clock in milliseconds since the Unix epoch.
-
-        v3.0 new capability — requires TWS / IB Gateway at server
-        version 213 or newer (the protobuf REST-messages gate). On an
-        older server this raises ``ValueError`` immediately. There's no
-        binary fallback because IBKR never shipped this message family
-        on the legacy NUL-separated wire.
-        """
+        """Return the IB server clock in milliseconds since the Unix epoch."""
         return self._startSingletonRequest(
             SingletonKey("currentTimeInMillis"), self.client.reqCurrentTimeInMillis
         )
 
     def reqAccountUpdatesAsync(self, account: str) -> Awaitable[None]:
-        """Async sibling of :meth:`reqAccountUpdates`."""
+        """Async sibling of :meth:`reqAccountUpdates`. Answers None when the
+        values are in."""
         # IBKR's answer names an account, not necessarily the one asked
         # for ("" for the only one): one account's request at a time.
         return self._startSingletonRequest(
@@ -3076,8 +3131,10 @@ class IB(Generic[EmptyT]):
     def reqAccountUpdatesMultiAsync(
         self, account: str, modelCode: str = ""
     ) -> Awaitable[None]:
-        """Async sibling of :meth:`reqAccountUpdatesMulti`."""
-        with self._reqIdRequest() as opened:
+        """Async sibling of :meth:`reqAccountUpdatesMulti`. Answers None when
+        the values are in, or when TWS refuses the request (with
+        ``RaiseRequestErrors``, a refusal raises ``RequestError``)."""
+        with self._reqIdRequest(refusal=refusedAsNone) as opened:
             self.client.reqAccountUpdatesMulti(opened.reqId, account, modelCode, False)
         return opened.future
 
@@ -3095,7 +3152,9 @@ class IB(Generic[EmptyT]):
         return list(self.wrapper.acctSummary.values())
 
     def reqAccountSummaryAsync(self) -> Awaitable[None]:
-        """Async sibling of :meth:`reqAccountSummary`."""
+        """Async sibling of :meth:`reqAccountSummary`. Answers None when the
+        summary is in, or when TWS refuses the request (with
+        ``RaiseRequestErrors``, a refusal raises ``RequestError``)."""
         tags = (
             "AccountType,NetLiquidation,TotalCashValue,SettledCash,"
             "AccruedCash,BuyingPower,EquityWithLoanValue,"
@@ -3109,7 +3168,7 @@ class IB(Generic[EmptyT]):
             "DayTradesRemainingT+2,DayTradesRemainingT+3,"
             "DayTradesRemainingT+4,Leverage,$LEDGER:ALL"
         )
-        with self._reqIdRequest() as opened:
+        with self._reqIdRequest(refusal=refusedAsNone) as opened:
             self.client.reqAccountSummary(opened.reqId, "All", tags)
         return opened.future
 
@@ -3318,7 +3377,7 @@ class IB(Generic[EmptyT]):
         useRth: bool,
         ignoreSize: bool = False,
         miscOptions: Sequence[TagValue] = (),
-    ) -> Awaitable[list]:
+    ) -> Awaitable[HistoricalTicks]:
         """Async sibling of :meth:`reqHistoricalTicks`."""
         miscOptions = _tagValueList(miscOptions)
         start = util.formatIBDatetime(startDateTime)
@@ -3354,7 +3413,9 @@ class IB(Generic[EmptyT]):
         with self._cancelling(opened, self.client.cancelHeadTimeStamp):
             return await opened.future
 
-    def reqSmartComponentsAsync(self, bboExchange):
+    def reqSmartComponentsAsync(
+        self, bboExchange: str
+    ) -> Awaitable[list[SmartComponent]]:
         """Async sibling of :meth:`reqSmartComponents`."""
         with self._reqIdRequest() as opened:
             self.client.reqSmartComponents(opened.reqId, bboExchange)
@@ -3553,8 +3614,9 @@ class IB(Generic[EmptyT]):
             opened.future, timeout, "reqHistoricalNewsAsync", opened.reqId
         )
 
-    async def requestFAAsync(self, faDataType: int):
-        """Async sibling of :meth:`requestFA`."""
+    async def requestFAAsync(self, faDataType: int) -> str | None:
+        """Async sibling of :meth:`requestFA`. Answers the XML, or None if
+        TWS does not answer within 4 seconds."""
         future = self._startSingletonRequest(
             CompositeKey("requestFA", (int(faDataType),)),
             lambda: self.client.requestFA(faDataType),
@@ -3598,25 +3660,25 @@ class IB(Generic[EmptyT]):
 
     # --- Public API expansion ----
 
-    def setServerLogLevel(self, logLevel: int):
+    def setServerLogLevel(self, logLevel: int) -> None:
         """Set the TWS / IB Gateway server-side log verbosity. 1=SYSTEM,
         2=ERROR, 3=WARNING, 4=INFORMATION, 5=DETAIL. Fire-and-forget.
         """
         self.client.setServerLogLevel(logLevel)
 
-    def reqSoftDollarTiersAsync(self) -> Awaitable[list]:
+    def reqSoftDollarTiersAsync(self) -> Awaitable[list[SoftDollarTier]]:
         """Fetch the soft-dollar tier list available to this account."""
         with self._reqIdRequest() as opened:
             self.client.reqSoftDollarTiers(opened.reqId)
         return opened.future
 
-    def reqFamilyCodesAsync(self) -> Awaitable[list]:
+    def reqFamilyCodesAsync(self) -> Awaitable[list[FamilyCode]]:
         """Fetch the FamilyCode list (FA users only)."""
         return self._startSingletonRequest(
             SingletonKey("familyCodes"), self.client.reqFamilyCodes
         )
 
-    def cancelHeadTimeStamp(self, reqId: int):
+    def cancelHeadTimeStamp(self, reqId: int) -> None:
         """Cancel an in-flight reqHeadTimeStamp.
 
         Sends the wire cancel and settles the in-flight registry entry
@@ -3627,7 +3689,7 @@ class IB(Generic[EmptyT]):
         self.client.cancelHeadTimeStamp(reqId)
         self.wrapper.requests.withdraw(ReqIdKey(reqId))
 
-    def cancelHistogramData(self, reqId: int):
+    def cancelHistogramData(self, reqId: int) -> None:
         """Cancel an in-flight reqHistogramData.
 
         Settles the registry future so the awaiter wakes; see
@@ -3636,49 +3698,46 @@ class IB(Generic[EmptyT]):
         self.client.cancelHistogramData(reqId)
         self.wrapper.requests.withdraw(ReqIdKey(reqId))
 
-    def cancelContractData(self, reqId: int):
-        """Cancel an in-flight reqContractDetails. Protobuf-only — TWS / IBG
-        server >= 215 (MIN_SERVER_VER_CANCEL_CONTRACT_DATA).
+    def cancelContractData(self, reqId: int) -> None:
+        """Cancel an in-flight reqContractDetails.
 
         Settles the registry future so the awaiter wakes.
         """
         self.client.cancelContractData(reqId)
         self.wrapper.requests.withdraw(ReqIdKey(reqId))
 
-    def cancelHistoricalTicks(self, reqId: int):
-        """Cancel an in-flight reqHistoricalTicks. Protobuf-only —
-        same gate as cancelContractData (215).
+    def cancelHistoricalTicks(self, reqId: int) -> None:
+        """Cancel an in-flight reqHistoricalTicks.
 
         Settles the registry future so the awaiter wakes.
         """
         self.client.cancelHistoricalTicks(reqId)
         self.wrapper.requests.withdraw(ReqIdKey(reqId))
 
-    def queryDisplayGroups(self, reqId: int):
+    def queryDisplayGroups(self, reqId: int) -> None:
         """Query the TWS display-group list. Server replies via
         ``Wrapper.displayGroupList(reqId, groups)``."""
         self.client.queryDisplayGroups(reqId)
 
-    def subscribeToGroupEvents(self, reqId: int, groupId: int):
+    def subscribeToGroupEvents(self, reqId: int, groupId: int) -> None:
         """Subscribe to TWS display-group event stream. Updates flow
         via ``Wrapper.displayGroupUpdated(reqId, contractInfo)``."""
         self.client.subscribeToGroupEvents(reqId, groupId)
 
-    def updateDisplayGroup(self, reqId: int, contractInfo: str):
+    def updateDisplayGroup(self, reqId: int, contractInfo: str) -> None:
         """Push a contract change into a TWS display group."""
         self.client.updateDisplayGroup(reqId, contractInfo)
 
-    def unsubscribeFromGroupEvents(self, reqId: int):
+    def unsubscribeFromGroupEvents(self, reqId: int) -> None:
         """Unsubscribe from TWS display-group event stream."""
         self.client.unsubscribeFromGroupEvents(reqId)
 
     def reqConfigAsync(self) -> Awaitable[ConfigResponse | None]:
-        """Fetch the TWS / IB Gateway runtime config. Protobuf-only —
-        server >= 219 (MIN_SERVER_VER_CONFIG). The future settles with
+        """Fetch the TWS / IB Gateway runtime config. The future settles with
         the raw ``ConfigResponse`` proto carrying nested
         LockAndExitConfig / ApiConfig / MessageConfig / OrdersConfig
         sub-messages, or None when TWS refuses the request."""
-        with self._reqIdRequest() as opened:
+        with self._reqIdRequest(refusal=refusedAsNone) as opened:
             self.client.reqConfig(opened.reqId)
         return opened.future
 
@@ -3690,12 +3749,11 @@ class IB(Generic[EmptyT]):
         orders=None,
         acceptedWarnings=None,
         resetAPIOrderSequence: bool = False,
-    ) -> Awaitable:
-        """Push a TWS / IB Gateway config update. Protobuf-only —
-        server >= 221 (MIN_SERVER_VER_UPDATE_CONFIG). The future settles
+    ) -> Awaitable[UpdateConfigResponse | None]:
+        """Push a TWS / IB Gateway config update. The future settles
         with the raw ``UpdateConfigResponse`` proto carrying status +
-        changed-fields list."""
-        with self._reqIdRequest() as opened:
+        changed-fields list, or None when TWS refuses the request."""
+        with self._reqIdRequest(refusal=refusedAsNone) as opened:
             self.client.updateConfig(
                 opened.reqId,
                 lockAndExit=lockAndExit,

@@ -18,6 +18,9 @@ from collections.abc import MutableMapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Final, TypeGuard, TypeVar
 
+from google.protobuf.descriptor import FieldDescriptor
+from google.protobuf.message import Message
+
 from ..util import UNSET_DECIMAL, UNSET_DOUBLE, UNSET_INTEGER, UNSET_LONG
 
 if TYPE_CHECKING:
@@ -28,9 +31,7 @@ if TYPE_CHECKING:
 # intentionally left out — for those, ``None`` is the domain unset sentinel
 # and is meant to skip the wire emission. If a caller sets ``None`` on a
 # plain ``int``, ``float``, ``bool`` or ``str`` field with a real default,
-# the field is set back to that default. The binary path does the
-# equivalent: ``Client._formatField`` writes None as "" when it formats
-# the message.
+# the field is set back to that default.
 _PLAIN_SCALAR_TYPES: Final[frozenset[str]] = frozenset({"int", "float", "bool", "str"})
 
 T = TypeVar("T")
@@ -38,20 +39,17 @@ T = TypeVar("T")
 
 def normalize_none_scalars(obj: T) -> T:
     """Coerce ``None`` on plain-scalar dataclass fields back to the field's
-    default value. Mutates and returns ``obj`` so callers can chain it on
-    converter entry — the proto path's analog of the binary path's
-    ``NoneType → ""`` formatter, which the TWS server parses as the
-    field's wire-default (typically ``0`` for plain ``int`` fields like
-    ``parentId``, ``ocaType``, ``triggerMethod``).
+    default value (typically ``0`` for plain ``int`` fields like
+    ``parentId``, ``ocaType``, ``triggerMethod``). Mutates and returns
+    ``obj`` so callers can chain it on converter entry.
 
     Without this normalization, a caller that sets ``parentId = None``
     (to send no parent link) produces a wire frame missing the field
     entirely; TWS reads
     proto3-absent as its own ``UNSET_INTEGER = 2147483647`` sentinel and
     rejects the request with ``Error 135: Can't find order with id =
-    2147483647``. The binary path always emits ``""`` for None and the
-    server reads ``""`` as the field's default, which is what
-    end-users expect from ``= None``.
+    2147483647``. The field's default is what end-users expect from
+    ``= None``.
 
     Only acts on plain-scalar annotations (``int`` / ``float`` / ``bool``
     / ``str``). ``int | None`` / ``Decimal | None`` / etc are left alone
@@ -103,10 +101,11 @@ def is_valid_int(value: int | None) -> TypeGuard[int]:
 
 def is_valid_float(value: float | Decimal | None) -> TypeGuard[float | Decimal]:
     """Float / Decimal analogue of :func:`is_valid_int`. Rejects
-    ``None`` and the IBKR magic ``UNSET_DOUBLE`` sentinel."""
+    ``None`` and the IBKR magic ``UNSET_DOUBLE`` sentinel, also as a
+    Decimal, which ``float()`` would turn back into it on the wire."""
     if value is None:
         return False
-    return value != UNSET_DOUBLE
+    return float(value) != UNSET_DOUBLE
 
 
 def is_valid_long(value: int | None) -> TypeGuard[int]:
@@ -121,10 +120,57 @@ def is_valid_decimal(value: Decimal | None) -> TypeGuard[Decimal]:
     """Stringly-encoded Decimal analogue. Rejects ``None`` and the
     ``UNSET_DECIMAL`` sentinel. Use for proto string fields that carry
     a Decimal in IBKR's canonical wire form (e.g.
-    ``Order.totalQuantity``)."""
+    ``Order.totalQuantity``). Rejects ``UNSET_DOUBLE`` too."""
     if value is None:
         return False
-    return value != UNSET_DECIMAL
+    return value != UNSET_DECIMAL and float(value) != UNSET_DOUBLE
+
+
+# The value IBKR writes in a numeric field it did not set, by the field's
+# protobuf type. A 32-bit field can hold only UNSET_INTEGER, a 64-bit one
+# UNSET_LONG; 2147483647 in a 64-bit field (a permId, say) is a value.
+_UNSET_BY_CPPTYPE: Final[dict[int, int | float]] = {
+    FieldDescriptor.CPPTYPE_INT32: UNSET_INTEGER,
+    FieldDescriptor.CPPTYPE_UINT32: UNSET_INTEGER,
+    FieldDescriptor.CPPTYPE_INT64: UNSET_LONG,
+    FieldDescriptor.CPPTYPE_UINT64: UNSET_LONG,
+    FieldDescriptor.CPPTYPE_DOUBLE: UNSET_DOUBLE,
+}
+
+
+def clear_unset_fields(message: Message) -> None:
+    """Clear every numeric field of ``message``, nested ones included,
+    that holds IBKR's unset value for its type, and drop such values from
+    repeated fields.
+
+    IBKR's clients send an unset field as absent, so a field present with
+    the unset value means the same: after this, the converters' ``HasField``
+    checks give the field's default (None in the domain objects). NaN and
+    infinity stay; +Infinity is a value for ``competeAgainstBestOffset``.
+    """
+    for field, value in message.ListFields():
+        if field.cpp_type == FieldDescriptor.CPPTYPE_MESSAGE:
+            if field.message_type.GetOptions().map_entry:
+                mapped = field.message_type.fields_by_name["value"]
+                if mapped.cpp_type == FieldDescriptor.CPPTYPE_MESSAGE:
+                    for item in value.values():
+                        clear_unset_fields(item)
+            elif field.is_repeated:
+                for item in value:
+                    clear_unset_fields(item)
+            else:
+                clear_unset_fields(value)
+            continue
+        unset = _UNSET_BY_CPPTYPE.get(field.cpp_type)
+        if unset is None:
+            continue
+        if field.is_repeated:
+            kept = [item for item in value if item != unset]
+            if len(kept) != len(value):
+                del value[:]
+                value.extend(kept)
+        elif value == unset:
+            message.ClearField(field.name)
 
 
 def format_proto_double(value: float) -> str:
@@ -144,8 +190,7 @@ def fill_tag_value_map(
     """Copy a domain ``list[TagValue]`` into a proto ``map<string,string>``.
 
     The target is the map field of the parent proto. An empty or ``None``
-    input leaves the map field unset on the wire. The binary path also
-    skips the options block when the list is empty.
+    input leaves the map field unset on the wire.
     """
     if not items:
         return
@@ -173,9 +218,8 @@ def safe_decimal(value: str | Decimal | float | None) -> Decimal | None:
     does not contaminate the result; ``Decimal(str(0.1)) == Decimal('0.1')``.
 
     Pre-coerced ``Decimal`` inputs pass through unchanged (after the
-    sentinel / NaN / Infinity guards) so callers like ``Decoder.parse``
-    that re-run the helper over already-coerced dataclass attributes
-    are idempotent.
+    sentinel / NaN / Infinity guards), so running the helper again over
+    an already-coerced value changes nothing.
     """
     if value is None or value == "":
         return None
@@ -204,10 +248,9 @@ def wire_size_to_float(s: str) -> float:
 
     Goes through ``safe_decimal`` so empty / ``"nan"`` / sentinel /
     garbage land as ``0.0`` instead of raising. The wrapper's
-    ``size == 0`` checks are semantically equivalent to "size is unset"
-    on the binary path, so dropping unparseable values to zero matches
-    that behaviour exactly. Used by the tick, market-depth and
-    historical-tick converters, whose wrapper methods take floats.
+    ``size == 0`` checks treat that as "size is unset". Used by the
+    tick, market-depth and historical-tick converters, whose wrapper
+    methods take floats.
     """
     d = safe_decimal(s)
     return float(d) if d is not None else 0.0

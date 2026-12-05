@@ -1,30 +1,30 @@
-[![Build](https://github.com/ib-api-reloaded/ib_async/actions/workflows/test.yml/badge.svg?branch=next)](https://github.com/ib-api-reloaded/ib_async/actions) [![PyVersion](https://img.shields.io/badge/python-3.11+-blue.svg)](#) <!-- [![Status](https://img.shields.io/badge/status-beta-green.svg)](#) --> [![PyPiVersion](https://img.shields.io/pypi/v/ib_async.svg)](https://pypi.python.org/pypi/ib_async) [![License](https://img.shields.io/badge/license-BSD-blue.svg)](#) <!-- [![Downloads](https://static.pepy.tech/badge/ib-insync)](https://pepy.tech/project/ib-insync) --> [![Docs](https://img.shields.io/badge/Documentation-green.svg)](https://ib-api-reloaded.github.io/ib_async/)
+[![Build](https://github.com/ib-api-reloaded/ib_async/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ib-api-reloaded/ib_async/actions) [![PyVersion](https://img.shields.io/badge/python-3.11+-blue.svg)](#) <!-- [![Status](https://img.shields.io/badge/status-beta-green.svg)](#) --> [![PyPiVersion](https://img.shields.io/pypi/v/ib_async.svg)](https://pypi.python.org/pypi/ib_async) [![License](https://img.shields.io/badge/license-BSD-blue.svg)](#) <!-- [![Downloads](https://static.pepy.tech/badge/ib-insync)](https://pepy.tech/project/ib-insync) --> [![Docs](https://img.shields.io/badge/Documentation-green.svg)](https://ib-api-reloaded.github.io/ib_async/)
 
 # ib_async
 
 ## Versions and branches
 
 In December 2026, IBKR will require TWS / IB Gateway 10.51 or later for
-API connections. ib_async 3.0, on the `next-protobuf` branch, is the
-version built for that. After December it is the only supported version.
-Until then, 2.1.0 and the `next` branch are transitional and get no new
-features. All performance, feature and usability work goes into 3.0.
+API connections. ib_async 3.0, on the `main` branch, is the version built
+for that, and the only supported version. ib_async 2.2.0, on the
+`legacy-2.x` branch, is the last 2.x release; that branch gets no further
+changes. All performance, feature and usability work goes into 3.0.
 
-|                     | 2.1.0                             | `next`                     | `next-protobuf`                    |
-| ------------------- | --------------------------------- | -------------------------- | ---------------------------------- |
-| What it is          | Released on PyPI in December 2025 | 2.x fixes made after 2.1.0 | ib_async 3.0                       |
-| Wire protocol       | IBKR's text protocol              | IBKR's text protocol       | IBKR's protobuf protocol           |
-| API server version  | Up to 178                         | Up to 178                  | Up to 226 (TWS / IB Gateway 10.51) |
-| Python              | 3.10+                             | 3.11+                      | 3.11 to 3.15, PyPy 3.11 and 3.12   |
-| After December 2026 | Legacy, unsupported               | Legacy, unsupported        | Supported                          |
+|                     | 2.2.0 (`legacy-2.x`, tag `v2.2.0`) | 3.0 (`main`)                                               |
+| ------------------- | ---------------------------------- | ---------------------------------------------------------- |
+| Released            | 2026-12-02                         | 2026-12-02                                                 |
+| Wire protocol       | IBKR's text protocol               | IBKR's protobuf protocol                                   |
+| API server version  | Up to 178                          | 226 to 228 (TWS / IB Gateway 10.51 or later; 228 is 10.53) |
+| Python              | 3.11+                              | 3.11 to 3.15, PyPy 3.11 and 3.12                           |
+| After December 2026 | Legacy, unsupported                | Supported                                                  |
 
 Three version numbers are involved, and they are often confused:
 
 - **Your TWS / IB Gateway version**, such as 10.51. IBKR sets the minimum.
-- **The API server version**, such as 178 or 226. The client and the
+- **The API server version**, such as 178, 226 or 228. The client and the
   gateway agree on it when they connect: the highest version both
   support. ib_async logs it on connect.
-- **The ib_async version**, such as 2.1.0 or 3.0.0. It decides the
+- **The ib_async version**, such as 2.2.0 or 3.0.0. It decides the
   highest API server version the client can use.
 
 Upgrading from 2.x to 3.0 changes some APIs. See the
@@ -38,7 +38,7 @@ it right next to your own code and keep going, instead of waiting days to
 months for a release. Please send the fix back as a pull request too.
 
 ```bash
-git clone -b next-protobuf https://github.com/ib-api-reloaded/ib_async.git
+git clone https://github.com/ib-api-reloaded/ib_async.git
 cd ib_async
 make protos        # generates the protobuf bindings; needs uv
 cd ../your-project
@@ -161,9 +161,16 @@ IBKR prunes old TWS API archives without notice. `make twsapi-status`
 shows whether the pinned archive is still downloadable next to the
 versions IBKR currently publishes, and `make twsapi-bump V=<version>`
 re-pins after checking the new archive carries the `.proto` schemas
-the build needs. To keep building a pruned
-pin, point `IB_TWSAPI_ARCHIVE` at a copy of its archive; the pinned
-SHA256 still applies.
+the build needs. From 10.53 IBKR publishes only installers, so pass
+the Linux installer's URL:
+`make twsapi-bump V=1053.01 FROM=https://download2.interactivebrokers.com/installers/tws-api/latest/tws-api-latest-linux-x64.sh`.
+The installer is read, never run. To keep building a pruned pin, point
+`IB_TWSAPI_ARCHIVE` at a copy of its archive; the pinned SHA256 still
+applies.
+
+`make twsapi-unpack FROM=<zip or installer> DEST=<dir>` writes the whole
+TWS API to a directory, IBKR's Python, Java and C++ clients included,
+to read how IBKR's own client handles a protocol change.
 
 `make help` lists every target. `make build` regenerates the bindings
 before building, so the wheel and sdist never depend on what is already

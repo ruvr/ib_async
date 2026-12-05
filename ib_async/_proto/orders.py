@@ -123,9 +123,7 @@ def createOrderProto(order: Order) -> Order_pb2.Order:
     (domain default ``True``) that stages the order instead of
     transmitting it.
 
-    Every Order field ``Order_pb2`` has is written; IBKR's ``Order_pb2``
-    has no ``auctionStrategy``, so an auction order's strategy is not sent
-    on this path. Compliance / origination fields (``customerAccount``,
+    Every Order field is written. Compliance / origination fields (``customerAccount``,
     ``professionalCustomer``, ``bondAccruedInterest``, ``includeOvernight``,
     ``submitter``) are written on send, so an order fetched and placed
     again keeps them. Specialized order-behavior flags (``allowPreOpen``,
@@ -133,12 +131,11 @@ def createOrderProto(order: Order) -> Order_pb2.Order:
     ``seekPriceImprovement``, ``whatIfType``, ``hedgeMaxSize``) are written
     too.
     """
-    # Wire-boundary parity with the binary path: ``Client.send`` maps
-    # ``None`` on a plain-int Order field to ``""``, which the server
-    # parses as the wire-default (``0`` for ``parentId`` / ``ocaType``
-    # / ``triggerMethod`` / …). The protobuf path can't emit ``""`` for
-    # an ``optional int32`` slot, so we coerce ``None → field default``
-    # here before the per-field gates run. Without this, a caller that
+    # ``None`` on a plain-int Order field means the field's default
+    # (``0`` for ``parentId`` / ``ocaType`` / ``triggerMethod`` / …).
+    # The proto can't carry ``None`` in an ``optional int32`` slot, so
+    # we coerce ``None → field default`` here before the per-field
+    # gates run. Without this, a caller that
     # sets ``order.parentId = None`` (to send no parent link) produces
     # a wire frame missing the field; TWS reads
     # proto3-absent as its own ``UNSET_INTEGER = 2147483647`` sentinel
@@ -300,8 +297,8 @@ def createOrderProto(order: Order) -> Order_pb2.Order:
         proto.scaleTable = order.scaleTable
 
     # Hedge: hedgeParam is only meaningful with a hedgeType. Send it only
-    # when hedgeType is set, as the binary path does; decoding reads it
-    # back only in that case too.
+    # when hedgeType is set; decoding reads it back only in that case
+    # too.
     if order.hedgeType:
         proto.hedgeType = order.hedgeType
         if order.hedgeParam:
@@ -422,6 +419,8 @@ def createOrderProto(order: Order) -> Order_pb2.Order:
         proto.conditionsIgnoreRth = order.conditionsIgnoreRth
     if order.conditionsIncludeOvernight:
         proto.conditionsIncludeOvernight = order.conditionsIncludeOvernight
+    if order.conditionsIncludeEarly:
+        proto.conditionsIncludeEarly = order.conditionsIncludeEarly
 
     if order.modelCode:
         proto.modelCode = order.modelCode
@@ -527,6 +526,8 @@ def createOrderProto(order: Order) -> Order_pb2.Order:
         proto.bondAccruedInterest = _decimalToWireString(order.bondAccruedInterest)
     if order.includeOvernight:
         proto.includeOvernight = order.includeOvernight
+    if order.includeEarly:
+        proto.includeEarly = order.includeEarly
     if order.submitter:
         proto.submitter = order.submitter
 
@@ -704,10 +705,9 @@ def _decodeOrderComboLegs(
         return []
     out: list[OrderComboLeg] = []
     for legProto in contractProto.comboLegs:
-        leg = OrderComboLeg()
-        if legProto.HasField("perLegPrice"):
-            leg.price = legProto.perLegPrice
-        out.append(leg)
+        # Built with the price so OrderComboLeg makes it a Decimal.
+        price = legProto.perLegPrice if legProto.HasField("perLegPrice") else None
+        out.append(OrderComboLeg(price=price))
     return out
 
 
@@ -962,6 +962,8 @@ def createOrder(
         order.conditionsIgnoreRth = proto.conditionsIgnoreRth
     if proto.HasField("conditionsIncludeOvernight"):
         order.conditionsIncludeOvernight = proto.conditionsIncludeOvernight
+    if proto.HasField("conditionsIncludeEarly"):
+        order.conditionsIncludeEarly = proto.conditionsIncludeEarly
     if proto.HasField("conditionsCancelOrder"):
         order.conditionsCancelOrder = proto.conditionsCancelOrder
 
@@ -1077,6 +1079,8 @@ def createOrder(
         order.bondAccruedInterest = safe_decimal(proto.bondAccruedInterest)
     if proto.HasField("includeOvernight"):
         order.includeOvernight = proto.includeOvernight
+    if proto.HasField("includeEarly"):
+        order.includeEarly = proto.includeEarly
     if proto.HasField("manualOrderIndicator"):
         order.manualOrderIndicator = proto.manualOrderIndicator
     if proto.HasField("submitter"):
@@ -1206,9 +1210,7 @@ def createOrderState(proto: OrderState_pb2.OrderState) -> OrderState:
         state.warningText = proto.warningText
     if proto.HasField("marginCurrency"):
         state.marginCurrency = proto.marginCurrency
-    # OutsideRTH margin variants — strings on the wire matching the
-    # in-RTH shape; the binary path delivers them through the same
-    # str-coerced field family.
+    # OutsideRTH margin variants — strings, like the in-RTH fields.
     if proto.HasField("initMarginBeforeOutsideRTH"):
         state.initMarginBeforeOutsideRTH = str(proto.initMarginBeforeOutsideRTH)
     if proto.HasField("maintMarginBeforeOutsideRTH"):
@@ -1236,6 +1238,33 @@ def createOrderState(proto: OrderState_pb2.OrderState) -> OrderState:
         state.completedTime = proto.completedTime
     if proto.HasField("completedStatus"):
         state.completedStatus = proto.completedStatus
+    # The order's working state, from TWS / IB Gateway 10.53.
+    if proto.HasField("averagePrice"):
+        state.averagePrice = safe_decimal(proto.averagePrice)
+    if proto.HasField("submittedQuantity"):
+        state.submittedQuantity = safe_decimal(proto.submittedQuantity)
+    if proto.HasField("currentPrice"):
+        state.currentPrice = safe_decimal(proto.currentPrice)
+    if proto.HasField("brokerToClientAssignedNumber"):
+        state.brokerToClientAssignedNumber = proto.brokerToClientAssignedNumber
+    if proto.HasField("exchangeToFund"):
+        state.exchangeToFund = proto.exchangeToFund
+    if proto.HasField("recentSubmitModifyTime"):
+        state.recentSubmitModifyTime = proto.recentSubmitModifyTime
+    if proto.HasField("submitTime"):
+        state.submitTime = proto.submitTime
+    if proto.HasField("routingStrategy"):
+        state.routingStrategy = proto.routingStrategy
+    if proto.HasField("assignedTo"):
+        state.assignedTo = proto.assignedTo
+    if proto.HasField("trailingKey"):
+        state.trailingKey = proto.trailingKey
+    if proto.HasField("crossType"):
+        state.crossType = proto.crossType
+    if proto.HasField("ticketOwnerSession"):
+        state.ticketOwnerSession = proto.ticketOwnerSession
+    if proto.HasField("scaleProgress"):
+        state.scaleProgress = proto.scaleProgress
     return state
 
 
@@ -1255,11 +1284,9 @@ def createExecution(proto: Execution_pb2.Execution) -> Execution:
     if proto.HasField("execId"):
         ex.execId = proto.execId
     # ``time`` is a wire string in IBKR's "YYYYmmdd  HH:MM:SS [tz]"
-    # format; the wrapper's existing tz-normalization code parses
-    # this. The binary-path execDetails handler does the parsing
-    # there, so we leave the raw string on the domain object for the
-    # wrapper to normalize per its existing flow.
-    # (See ``Wrapper.execDetails`` for the parse + tz application.)
+    # format. The converter has no time zone, so it leaves the raw
+    # string; the decoder (``Decoder._normalizeExecutionTime``) parses
+    # it in the IB's time zone.
     if proto.HasField("acctNumber"):
         ex.acctNumber = proto.acctNumber
     if proto.HasField("exchange"):
@@ -1324,11 +1351,10 @@ def createCommissionReport(
     if proto.HasField("bondYield"):
         report.yield_ = safe_decimal(proto.bondYield)
     if proto.HasField("yieldRedemptionDate"):
-        # Historic int domain field; wire ships YYYYMMDD as string.
-        try:
-            report.yieldRedemptionDate = int(proto.yieldRedemptionDate)
-        except ValueError:
-            report.yieldRedemptionDate = 0
+        # Historic int domain field; wire ships YYYYMMDD as string. An
+        # unset or unreadable date stays 0.
+        date = safe_decimal(proto.yieldRedemptionDate)
+        report.yieldRedemptionDate = int(date) if date is not None else 0
     return report
 
 
@@ -1554,8 +1580,7 @@ def createExecutionFilterProto(
     execFilter: ExecutionFilter,
 ) -> ExecutionFilter_pb2.ExecutionFilter:
     # Wire-boundary coalesce — restore dataclass defaults for any plain
-    # scalar a caller stomped to ``None``. Mirrors the binary path's
-    # ``NoneType → ""`` formatter at converter entry.
+    # scalar a caller stomped to ``None``.
     normalize_none_scalars(execFilter)
 
     proto = ExecutionFilter_pb2.ExecutionFilter()
@@ -1575,10 +1600,8 @@ def createExecutionFilterProto(
         proto.exchange = execFilter.exchange
     if execFilter.side:
         proto.side = execFilter.side
-    # ``lastNDays`` / ``specificDates`` ship past
-    # ``MIN_SERVER_VER_PARAMETRIZED_DAYS_OF_EXECUTIONS`` (200). The
-    # gating is the caller's responsibility; the encoder unconditionally
-    # writes when the domain field carries a non-sentinel value.
+    # ``lastNDays`` / ``specificDates`` are written when the domain field
+    # carries a value.
     if _isValidInt(execFilter.lastNDays):
         proto.lastNDays = execFilter.lastNDays
     if execFilter.specificDates:

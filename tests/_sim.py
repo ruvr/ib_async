@@ -38,6 +38,16 @@ EXECUTED = dt.datetime(2026, 10, 14, 15, 30, tzinfo=dt.UTC)
 CONTRACT = ibi.Stock("SIM", "SMART", "USD", conId=1)
 CLIENT_ID = 7
 
+# IBKR's texts for the error codes that refuse a cancel.
+REFUSED_CANCEL_TEXTS: dict[int, str] = {
+    136: "This order cannot be cancelled.",
+    137: "VWAP orders can only be cancelled up to three minutes before the start time.",
+    161: "Cancel attempted when order is not in a cancellable state. "
+    "Order permId = {permId}",
+    10148: "OrderId {orderId} that needs to be cancelled can not be cancelled, "
+    "state: {state}.",
+}
+
 T = TypeVar("T")
 
 # The empty values (IBDefaults) the tests use that are not numbers.
@@ -160,7 +170,7 @@ class SimulatedTws:
         self.ib = ibi.IB() if defaults is None else ibi.IB(defaults)
         self.client = MagicMock()
         self.client.isConnected.return_value = True
-        self._reqIds = iter(range(1000, 10**6))
+        self._lastReqId = 999
         self.client.getReqId.side_effect = self._reqId
         for name, hasReqId in REQUESTS.items():
             getattr(self.client, name).side_effect = functools.partial(
@@ -182,11 +192,11 @@ class SimulatedTws:
         # Orders other API clients placed. TWS sends their messages only to
         # the master client, so sending them makes this IB the master client.
         self.otherOrders: list[PlacedOrder] = []
-        self._otherPermIds = iter(range(2_000_000, 10**7))
+        self._lastOtherPermId = 1_999_999
         # The master client id set in TWS's API settings, as reqConfig
         # reports it; None when unset.
         self.masterClientId: int | None = None
-        self._execIds = iter(range(1, 10**6))
+        self._lastExecNumber = 0
         # Executions sent, keyed by execId, with the order and commission report.
         self.executions: dict[
             str, tuple[PlacedOrder, ibi.Execution, ibi.CommissionReport]
@@ -214,7 +224,8 @@ class SimulatedTws:
     def _reqId(self) -> int:
         if not self.connected:
             raise ConnectionError("Not connected")  # same as Client.getReqId
-        return next(self._reqIds)
+        self._lastReqId += 1
+        return self._lastReqId
 
     def _asked(self, name: str, hasReqId: bool, *args: ClientArg) -> None:
         if not self.connected:
@@ -252,8 +263,9 @@ class SimulatedTws:
         """An order another API client placed. Nothing is sent until the
         server reports it, as with ``acknowledge``."""
         assert clientId != CLIENT_ID
+        self._lastOtherPermId += 1
         copy = dataclasses.replace(
-            order, orderId=orderId, clientId=clientId, permId=next(self._otherPermIds)
+            order, orderId=orderId, clientId=clientId, permId=self._lastOtherPermId
         )
         placed = PlacedOrder(orderId, CONTRACT, copy)
         self.otherOrders.append(placed)
@@ -539,7 +551,11 @@ class SimulatedTws:
         Sends the execution, the new order status, and the commission
         report. With ``reportFirst`` the commission report is sent before
         the execution, as happens in a replay race."""
-        execId = f"{placed.orderId}.{next(self._execIds)}"
+        # IBKR's execIds have four segments, and a correction differs only
+        # in the digits after the final period. The simulator numbers
+        # executions in the second segment.
+        self._lastExecNumber += 1
+        execId = f"0000e9b5.{self._lastExecNumber:08x}.01.01"
         execution = ibi.Execution(
             execId=execId,
             time=EXECUTED,
@@ -548,6 +564,7 @@ class SimulatedTws:
             permId=placed.order.permId,
             clientId=placed.order.clientId,
             orderId=placed.orderId,
+            cumQty=placed.filled + shares,
         )
         report = ibi.CommissionReport(execId=execId, commissionAndFees=Decimal(1))
         self.executions[execId] = (placed, execution, report)
@@ -578,6 +595,19 @@ class SimulatedTws:
         self.wrapper.error(placed.orderId, code, "Order rejected - reason:", "")
         self.run()
 
+    def refuseCancel(self, placed: PlacedOrder, code: int = 10148) -> None:
+        """Refuse the client's cancel with error ``code``. The order is
+        unchanged at the server (still working, or already ended), and no
+        status follows."""
+        assert placed.cancelRequested
+        text = REFUSED_CANCEL_TEXTS[code].format(
+            orderId=placed.orderId,
+            permId=placed.order.permId,
+            state=placed.lastStatus,
+        )
+        self.wrapper.error(placed.orderId, code, text, "")
+        self.run()
+
     def refuseModification(self, placed: PlacedOrder, code: int = 201) -> None:
         """Refuse the last modification with error ``code``. The order keeps
         working as it was, and no status follows."""
@@ -591,6 +621,23 @@ class SimulatedTws:
         placed.ended = "rejected"
         self._orderStatus(placed, "Inactive")
         self.run()
+
+    def correctFill(self, execId: str) -> str:
+        """Send IBKR's documented correction of execution ``execId``: the
+        same execution with an execId that differs only in the digits
+        after the final period. The simulator also sends a commission
+        report for it, which IBKR does not document. No status follows.
+        Return the correction's execId."""
+        placed, execution, report = self.executions[execId]
+        base, _, revision = execId.rpartition(".")
+        correctionId = f"{base}.{int(revision) + 1:02d}"
+        correction = dataclasses.replace(execution, execId=correctionId)
+        correctionReport = dataclasses.replace(report, execId=correctionId)
+        self.executions[correctionId] = (placed, correction, correctionReport)
+        self.wrapper.execDetails(-1, placed.contract, correction)
+        self.wrapper.commissionReport(correctionReport)
+        self.run()
+        return correctionId
 
     def repeatFill(self, execId: str) -> None:
         """Send an execution and its commission report again."""

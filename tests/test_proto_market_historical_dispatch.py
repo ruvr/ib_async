@@ -2,17 +2,15 @@
 
 Same pattern as ``test_proto_accounts_dispatch``: synthetic proto
 payloads route through ``Decoder.processProtoBuf`` and the resulting
-wrapper / ticker / registry state is asserted directly. Send-side per
-``useProtoBuf(canonicalMsgId)`` boolean: a server below the per-family
-gate emits NUL-separated text framing; a server at or above the gate
-emits a 4-byte BE protobuf frame.
+wrapper / ticker / registry state is asserted directly. On the send side
+every request goes out as a protobuf frame.
 
 Coverage spans the market-data and historical receive msgIds (TickPrice, TickSize,
 TickGeneric, TickString, MarketDepth, MarketDepthL2, MarketDataType,
 MktDepthExchanges, RerouteMktData/Depth, RealTimeBarTick,
 HeadTimestamp, HistogramData, HistoricalDataUpdate, HistoricalTicks*,
-TickByTick, HistoricalSchedule, HistoricalDataEnd) and the per-msgId
-gating for reqMktData / cancelMktData / reqMktDepth / cancelMktDepth /
+TickByTick, HistoricalSchedule, HistoricalDataEnd) and the protobuf
+requests for reqMktData / cancelMktData / reqMktDepth / cancelMktDepth /
 reqMarketDataType / reqMktDepthExchanges / reqHistoricalData /
 cancelHistoricalData / reqRealTimeBars / cancelRealTimeBars /
 reqHeadTimeStamp / cancelHeadTimeStamp / reqHistogramData /
@@ -21,6 +19,8 @@ cancelTickByTickData.
 """
 
 from __future__ import annotations
+
+import datetime
 
 import ib_async as ibi
 from ib_async._pb import (
@@ -132,7 +132,15 @@ def test_market_data_type_proto_updates_ticker():
     ticker = _seedTicker(ib, 7)
     proto = MarketDataType_pb2.MarketDataType(reqId=7, marketDataType=3)
     ib.client.decoder.processProtoBuf(58, proto.SerializeToString())
-    assert ticker.marketDataType == 3
+    assert ticker.marketDataType is ibi.MarketDataType.DELAYED
+
+
+def test_market_data_type_proto_without_a_type_reports_nothing():
+    ib = _ibAtVersion(207)
+    ticker = _seedTicker(ib, 7)
+    proto = MarketDataType_pb2.MarketDataType(reqId=7)
+    ib.client.decoder.processProtoBuf(58, proto.SerializeToString())
+    assert ticker.marketDataType is None
 
 
 def test_reroute_mkt_data_req_proto_does_not_raise():
@@ -176,15 +184,20 @@ def test_historical_data_end_proto_settles_singleton():
     assert req.future.done()
 
 
-def test_historical_ticks_proto_routes_through_wrapper():
-    """Smoke test: HistoricalTicks decodes and dispatches without error.
-    The wrapper.historicalTicks routes via the requests registry; with
-    no waiter open the call is a no-op."""
-    ib = _ibAtVersion(207)
+def test_historical_ticks_answer_datetimes_in_the_default_zone():
+    """Tick times come as epoch seconds and are read in the IB's default
+    time zone, as bar and execution times are."""
+    ib = _ibAtVersion(226)
+    req = ib.wrapper.requests.open(ReqIdKey(7), container=[])
     proto = HistoricalTicks_pb2.HistoricalTicks(reqId=7, isDone=True)
     t = proto.historicalTicks.add()
     t.time, t.price, t.size = 1700000000, 150.0, "100"
     ib.client.decoder.processProtoBuf(96, proto.SerializeToString())
+
+    [tick] = req.future.result()
+    zone = ib.wrapper.defaultTimezone
+    assert tick.time == datetime.datetime.fromtimestamp(1700000000, zone)
+    assert tick.time.tzinfo is zone
 
 
 def test_tick_by_tick_oneof_dispatch_routes_to_all_last():
@@ -239,16 +252,6 @@ def test_req_mkt_data_uses_protobuf_at_gate():
     assert proto.reqId == 7
     assert proto.contract.symbol == "AAPL"
     assert proto.snapshot is True
-
-
-def test_req_mkt_data_uses_binary_below_gate():
-    ib = _ibAtVersion(205)
-    sent = _captureSend(ib)
-    contract = ibi.Stock("AAPL", "SMART", "USD")
-    ib.client.reqMktData(7, contract, "", False, False, [])
-    assert sent[0][4:].startswith(
-        b"\x00\x00\x00\x01"
-    )  # REQ_MKT_DATA=1, raw int (server>=201)
 
 
 def test_cancel_mkt_data_uses_protobuf_at_gate():

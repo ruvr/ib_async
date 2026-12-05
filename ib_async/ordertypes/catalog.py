@@ -456,24 +456,6 @@ CATALOG: tuple[OrderTypeSpec, ...] = (
         example='"BUY", 10',
     ),
     OrderTypeSpec(
-        className="AuctionLimitOrder",
-        title="Auction Limit",
-        orderType="LMT",
-        summary="A limit order in a BOX price improvement auction.",
-        stability=VENUE,
-        params=(
-            LMT_PRICE,
-            Param(
-                "auctionStrategy",
-                "auctionStrategy",
-                "1 match, 2 improvement, 3 transparent.",
-            ),
-        ),
-        products=("OPT",),
-        exchanges=("BOX",),
-        example='"BUY", 10, 2.50, 2',
-    ),
-    OrderTypeSpec(
         className="PeggedToStockOrder",
         title="Pegged to Stock",
         orderType="PEG STK",
@@ -1008,9 +990,9 @@ ALGOS: tuple[AlgoSpec, ...] = (
 # Each constructor and each strategy once, or a later one would shadow it.
 checkUnique(
     "order type and algo classes",
-    [*(s.className for s in CATALOG), *(a.className for a in ALGOS)],
+    [s.className for s in CATALOG] + [a.className for a in ALGOS],
 )
-checkUnique("algo strategies", (spec.strategy for spec in ALGOS))
+checkUnique("algo strategies", [spec.strategy for spec in ALGOS])
 # The algos by constructor name, and by strategy (to name an order's algo).
 ALGO_SPECS: dict[str, AlgoSpec] = {spec.className: spec for spec in ALGOS}
 ALGO_BY_STRATEGY: dict[str, AlgoSpec] = {spec.strategy: spec for spec in ALGOS}
@@ -1075,10 +1057,25 @@ OPTIONS: tuple[OptionSpec, ...] = (
     OptionSpec(
         title="Overnight session",
         fields=("includeOvernight",),
-        summary="Includes overnight trading.",
+        summary="Lets the order fill during the extended trading hours and "
+        "the overnight session.",
+        usage="IBKR marks includeOvernight deprecated in TWS API 10.53, in "
+        "favor of includeEarly (Early pre-session). TWS / IB Gateway older "
+        "than 10.53 takes only includeOvernight.",
         stability=VENUE,
         products=("STK",),
         example='LimitOrder("BUY", 100, 50.00, includeOvernight=True)',
+    ),
+    OptionSpec(
+        title="Early pre-session",
+        fields=("includeEarly",),
+        summary="Lets the order fill during the extended trading hours and "
+        "the early pre-session.",
+        usage="Needs TWS / IB Gateway 10.53 or later; placeOrder raises "
+        "ValueError on an older one, which has no field for it.",
+        stability=VENUE,
+        products=("STK",),
+        example='LimitOrder("BUY", 100, 50.00, includeEarly=True)',
     ),
     OptionSpec(
         title="Cash quantity",

@@ -37,7 +37,6 @@ from ib_async.contract import (
     Contract,
     ContractDescription,
     ContractDetails,
-    DeltaNeutralContract,
     ScanData,
 )
 from ib_async.depth import DepthOperation
@@ -86,7 +85,7 @@ from ib_async.objects import (
 from ib_async.order import Order, OrderState, OrderStatus, Trade
 from ib_async.runtime import Tally
 from ib_async.streams import Stream
-from ib_async.ticker import HaltedStatus, Ticker
+from ib_async.ticker import HaltedStatus, MarketDataType, Ticker
 from ib_async.util import (
     UNSET_DOUBLE,
     UNSET_INTEGER,
@@ -142,13 +141,14 @@ PRICE_TICK_MAP: Final[TickDict] = {
     99: "etfNavLow",
     101: "estimatedIpoMidpoint",
     102: "finalIpoLast",
-    # Odd-lot quotes (TickType 105 ODD_LOT_BID / 106 ODD_LOT_ASK).
-    # IBKR added the odd-lot generic-tick family for retail-sized prints
-    # that round-lot consolidated quotes hide. Without these mappings,
-    # the assert in :meth:`Wrapper.priceSizeTick` would fire mid-stream
-    # the moment a server delivers an odd-lot price.
+    # Odd-lot quotes (TickType 105 ODD_LOT_BID / 106 ODD_LOT_ASK), for
+    # retail-sized orders that round-lot consolidated quotes hide.
     105: "oddLotBid",
     106: "oddLotAsk",
+    # A combo's bid and ask implied from its legs (generic tick 760),
+    # from TWS / IB Gateway 10.53 (server version 227).
+    112: "comboImpliedBid",
+    113: "comboImpliedAsk",
 }
 
 
@@ -295,13 +295,43 @@ class RequestError(Exception):
         self.message = message
 
 
-# An error that names an order is handled in one of three ways. IBKR's error
+# An error that names an order is handled in one of four ways. IBKR's error
 # callback does not say what happened to the order, so these lists do.
 #
-# 1. The order is still live, whatever it was doing (_WARNING_CODES).
+# 1. The order is still live, whatever it was doing (_WARNING_CODES), except
+#    that _REFUSED_REQUEST_CODES end a new order TWS has not accepted.
 # 2. The code ends the order, unless the order was modified after TWS
 #    acknowledged it (_ENDS_UNMODIFIED_ORDER_CODES).
-# 3. Any other error ends the order, including 202 (Order cancelled).
+# 3. A refused cancel leaves the order as it was (_REFUSED_CANCEL_CODES).
+# 4. Any other error ends the order, including 202 (Order cancelled).
+#
+# Sources, most reliable first:
+#
+# a. IBKR's error code table, the current one. It lists codes the old page
+#    does not (10310 to 10347 among them):
+#      https://www.interactivebrokers.com/docs/tws-api/doc/error/codes
+#    It gives each code's text, not what the code does to the order. The
+#    site refuses automated fetches, so read it in a browser.
+# b. IBKR's old message code page, which IBKR has deprecated and which ends
+#    at 10284. The texts below are quoted from it unless a code names
+#    another source:
+#      https://interactivebrokers.github.io/tws-api/message_codes.html
+# c. Reports of what TWS did with an order after a code, cited at the code.
+#    A quoted IBKR rejection text ("New order rejected - ...") outweighs a
+#    forum reply's opinion.
+#
+# A code moves out of the default (4) only on evidence of what happens to
+# the order. Its wording alone is not enough. Reviewed on 2026-11-26 and
+# left at the default, since only their texts are known. The texts are
+# paraphrased from search excerpts of table a, except 10340's:
+#   10310 the Solicited field is for orders initiated or recommended by
+#         the broker or advisor and approved by the client.
+#   10331 a stop order warning.
+#   10332 a cryptocurrency volatility warning.
+#   10333 an option exercise at the money warning.
+#   10334 confirm the omnibus order account.
+#   10340 The following order attribute is not supported: %s
+#   10347 the security has limited liquidity.
 
 # Warnings are currently:
 # 105 - Order being modified does not match the original order. (?)
@@ -311,25 +341,32 @@ class RequestError(Exception):
 # 329 - Order modify failed. Cannot change to the new order type.
 # 399 - Order message error
 # 404 -	Shares for this order are not immediately available for short sale. The order will be held while we attempt to locate the shares.
-# 434 -	The order size cannot be zero.
+# 434 -	The order size cannot be zero. (Kept as a warning; why is not
+#       recorded. 160, with the same meaning, ends a new order.)
 # 481 - Order size was reduced. IBKR support says the order is not rejected; it
 #       can mean IBKR has no shares to borrow for a short sale
 #       (https://dimon.ca/dmitrys-tws-api-faq/).
 # 492 - ? not listed
 # 10167 ? not listed
 # 10349 - Warning about "Order TIF was set to DAY based on order preset" but does NOT cancel active order
-# Note: error 321 means error validing, but if the message is the result of a MODIFY, the order _is still live_ and we must not delete it.
-# TODO: investigate if error 321 happens on _new_ order placement with incorrect parameters too, then we should probably delete the order.
+# Notices, not refusals, by IBKR's text:
+# 131 - The sweep-to-fill flag and display size are only valid for US stocks
+#       routed through SMART, and will be ignored.
+# 10018 - Orders use EV warning.
+# 10233 - Defaults were inherited from CASH preset during the creation of this
+#         order.
 
 # Previously this was included as a Warning condition, but 202 is literally "Order Canceled" error status, so now it is an order-delete error:
 # 202 - Order cancelled - Reason:
 
 # Errors that end an order, except one modified after TWS acknowledged it
-# (``Trade.modifyUnconfirmed``). A refused modification leaves the order
+# (``Trade.modifyUnconfirmed``). This list only holds back an end: a code
+# not on any list ends every order, and a code here ends every order but a
+# modified one, which stays live. A refused modification leaves the order
 # working on its old terms and no status follows. TWS does not confirm a
 # modification, so a later error of this kind on a modified order also leaves
-# it live until TWS reports a status that ends it. Texts are from
-# https://interactivebrokers.github.io/tws-api/message_codes.html
+# it live until TWS reports a status that ends it. Texts are from source b
+# above unless a code names another.
 #
 # Reported on a modification:
 #   201   Order rejected - reason: (an invalid stop price; the order stayed
@@ -344,14 +381,127 @@ class RequestError(Exception):
 #   444   Volatility Combo order is not yet acknowledged. Cannot submit changes at this time.
 #   10241 Order Quantity is expressed in monetary terms. Modification is not supported via API.
 #   10242 Fractional-sized order cannot be modified via API.
+#   10341 Parent order id cannot be modified. (table a)
 # These check the same fields as 439. No report of them on a modification is
 # known:
 #   441   Algo attributes validation failed:
 #   442   Specified algorithm is not allowed for this order.
 #   443   Order processing failed. Unknown algo attribute.
+# Validation of the order's terms. No report of them on a modification is
+# known; TWS checks a modification's terms as it does a new order's (109,
+# 163, 382 and 383 check the precautionary order settings, unless the
+# account bypasses them for API orders):
+#   109   Price is out of the range defined by the Percentage setting at
+#         order defaults frame. The order will not be transmitted.
+#   160   The size value cannot be zero.
+#   163   The price specified would violate the percentage constraint
+#         specified in the default order settings.
+#   355   Order size does not conform to market rule.
+#   382   The price specified violates the number of ticks constraint
+#         specified in the default order settings.
+#   383   The size specified violates the size constraint specified in the
+#         default order settings.
+#   388   Order size is smaller than the minimum requirement.
+#   403   Invalid stop price.
+#   10240 You must enter a valid Price Cap.
+# The API precautionary settings (Global Configuration, API, Precautions).
+# TWS sends these only while the matching "Bypass ... for API Orders"
+# setting is off; with it on, the order goes out without a message.
+#   10311 This order will be directly routed to <exchange>. Direct routed
+#         orders may result in higher trade fees. Restriction is specified
+#         in Precautionary Settings of Global Configuration/API.
+#         A Sierra Chart user quotes it as "New order rejected - This order
+#         will be directly routed to ISLAND." Orders were rejected until
+#         "Bypass Redirect Order warning for Stock API Orders" was on:
+#         https://www.sierrachart.com/SupportBoard.php?ThreadID=81405
+#         The full text with the code:
+#         https://github.com/IbcAlpha/IBC/issues/222
+#   10329 This order will be directly routed to OVERNIGHT. Restriction is
+#         specified in Precautionary Settings of Global Configuration/API.
+#         https://www.elitetrader.com/et/threads/ib-api-and-overnight-orders.383142/
+#         The one report found. The poster's trades filled from TWS; a reply
+#         calls the code a notice; nothing shows whether the API order was
+#         rejected. It is here because a modified order stays live under
+#         either reading. Whether it ends a new order is unconfirmed: if it
+#         is a notice, it belongs in _WARNING_CODES. Settle it by placing an
+#         order TWS routes to OVERNIGHT with the redirect bypass off.
 _ENDS_UNMODIFIED_ORDER_CODES: Final[frozenset[int]] = frozenset(
-    {104, 134, 201, 422, 439, 440, 441, 442, 443, 444, 10241, 10242}
+    {
+        104,
+        109,
+        134,
+        160,
+        163,
+        201,
+        355,
+        382,
+        383,
+        388,
+        403,
+        422,
+        439,
+        440,
+        441,
+        442,
+        443,
+        444,
+        10240,
+        10241,
+        10242,
+        10311,
+        10329,
+        10341,
+    }
 )
+
+# Errors that refuse a cancel request. The order is unchanged: it keeps
+# working, or it has already ended and its status reports how. IBKR's
+# PendingCancel likewise means an execution may still arrive. Texts are from
+# https://interactivebrokers.github.io/tws-api/message_codes.html
+#   136   This order cannot be cancelled.
+#   137   VWAP orders can only be cancelled up to three minutes before the
+#         start time.
+#   161   Cancel attempted when order is not in a cancellable state.
+#   10148 OrderId <OrderId> that needs to be cancelled can not be cancelled,
+#         state:
+_REFUSED_CANCEL_CODES: Final[frozenset[int]] = frozenset({136, 137, 161, 10148})
+
+# Warnings that refuse the request they name. IBKR sends nothing more for
+# it, so they end an in-flight request (a what-if order or a data request)
+# and a new order TWS has not accepted. An accepted order stays live: the
+# refusal was of a modification or a cancel.
+#   110   The price does not conform to the minimum price variation for
+#         this contract.
+#   321   Server error when validating an API client request. Sent, for
+#         example, for any order while the API is in Read-Only mode, a
+#         what-if order for an incomplete contract, or an unknown model
+#         name.
+_REFUSED_REQUEST_CODES: Final[frozenset[int]] = frozenset({110, 321})
+
+
+def _accepted(trade: Trade) -> bool:
+    """Whether TWS has accepted the order: it has sent the order back
+    (``serverOrder``) or reported a status, which carries the ``permId``
+    TWS assigned. A warning before either, such as 10349, does not
+    count."""
+    return trade.serverOrder is not None or bool(trade.orderStatus.permId)
+
+
+def _sameExecution(earlier: Fill, fill: Fill) -> bool:
+    """Whether ``fill`` repeats ``earlier``'s execution, as IBKR describes a
+    correction ("all parameters identical except for the execID"): same
+    order, contract, account, side, shares and cumulative quantity. Two
+    real executions of one order differ in cumulative quantity. Combo legs
+    differ in contract, and allocations differ in account."""
+    a, b = earlier.execution, fill.execution
+    return (
+        bool(a.permId)
+        and a.cumQty is not None
+        and (a.permId, a.acctNumber, a.side, a.shares, a.cumQty)
+        == (b.permId, b.acctNumber, b.side, b.shares, b.cumQty)
+        and earlier.contract.conId == fill.contract.conId
+    )
+
 
 # Connection-state notifications (TWS "system messages" with reqId=-1):
 #   1100 - "Connectivity between IB and TWS has been lost."
@@ -371,6 +521,7 @@ _WARNING_CODES: Final[frozenset[int]] = frozenset(
     {
         105,
         110,
+        131,
         165,
         321,
         329,
@@ -382,9 +533,11 @@ _WARNING_CODES: Final[frozenset[int]] = frozenset(
         1100,
         1101,
         1102,
+        10018,
         10090,
         10091,
         10167,
+        10233,
         10349,
     }
 )
@@ -397,6 +550,9 @@ _WARNING_CODES: Final[frozenset[int]] = frozenset(
 #   200   no security definition for the request
 #   309   max number of market depth requests reached
 #   316   market depth HALTED, re-subscribe
+#   321   server error when validating an API client request (such as
+#         "Model name '' is incorrect" for reqPnL); a warning for an
+#         accepted order, an error for a stream
 #   354   not subscribed to the requested market data
 #   10089 requires an additional market data subscription
 #   10186 not subscribed, and delayed data not enabled
@@ -404,7 +560,7 @@ _WARNING_CODES: Final[frozenset[int]] = frozenset(
 # (the live request with that id continues), 322, 10197 (competing live
 # session), and the warnings above (10090, 10091, 10167).
 STREAM_ENDING_CODES: Final[frozenset[int]] = frozenset(
-    {101, 200, 309, 316, 354, 10089, 10186}
+    {101, 200, 309, 316, 321, 354, 10089, 10186}
 )
 
 
@@ -491,6 +647,14 @@ class Wrapper(Generic[EmptyT]):
     _liveExecIds: set[str] = field(init=False)
     """Executions already emitted through the live event surface."""
 
+    _attachedExecIds: set[str] = field(init=False)
+    """Executions whose Fill is in their Trade's ``fills``. An execution
+    belongs to one order, so this answers for its Trade."""
+
+    _fillsByExecIdBase: dict[str, list[Fill]] = field(init=False)
+    """The fills for each execId up to its final period, to notice a
+    correction (see ``_noteCorrection``)."""
+
     _fillsAwaitingTrade: dict[int, list[str]] = field(init=False)
     """Live executions that arrived before their order had a Trade, by
     permId. The Trade takes them in, with their events, when it appears."""
@@ -571,6 +735,8 @@ class Wrapper(Generic[EmptyT]):
         self.permId2Trade = {}
         self.fills = {}
         self._liveExecIds = set()
+        self._attachedExecIds = set()
+        self._fillsByExecIdBase = {}
         self._fillsAwaitingTrade = {}
         self._pendingCommissionReports = OrderedDict()
         self.newsTicks = []
@@ -607,19 +773,16 @@ class Wrapper(Generic[EmptyT]):
         2. Close every live :class:`Subscription` with
            ``send_cancel=False`` (the socket is gone). Each Subscription
            sets done on its per-subscriber ``updateEvent`` — bars,
-           scanner data lists — so consumers awaiting more updates
+           scanner data lists, a snapshot's Ticker — and the last stream
+           on a shared Ticker ends it, so consumers awaiting more updates
            wake up.
-        3. Set done on the pooled ``Ticker.updateEvent`` for every
-           Ticker we know about. Tickers are shared across mktData /
-           tickByTick / mktDepth subscriptions and are therefore not
-           owned by any individual Subscription.
-        4. For every still-live trade, emit a final ``Disconnected``
+        3. For every still-live trade, emit a final ``Disconnected``
            transition + audit log entry, then set done on every
            per-trade event. Trades that were already in a done state
            keep their terminal status; we only set done on their events.
-        5. Emit ``globalErrorEvent`` so any module-wide observer is
+        4. Emit ``globalErrorEvent`` so any module-wide observer is
            notified.
-        6. ``reset()`` wipes wrapper state. The watchdog reconnects and
+        5. ``reset()`` wipes wrapper state. The watchdog reconnects and
            re-syncs from the server.
         """
 
@@ -627,13 +790,8 @@ class Wrapper(Generic[EmptyT]):
 
         self.tally.disconnects += 1
         self.requests.fail_all(error)
-        # Closing a snapshot subscription sets its own Ticker done. Pooled
-        # Tickers, which streams share, are set done below.
         self.tally.subscriptionsDisconnected += len(self.subscriptions)
         self.subscriptions.close_all(send_cancel=False)
-
-        for ticker in self.subscriptions.pooled_tickers():
-            ticker.updateEvent.set_done()
 
         now = datetime.now(self.defaultTimezone)
         # Snapshot the trades dict because ``trade.statusEvent.emit`` and
@@ -797,11 +955,8 @@ class Wrapper(Generic[EmptyT]):
 
     def nextValidId(self, reqId: int):
         # Bump the client's reqId sequence so subsequent requests don't
-        # collide with the server-side counter. On the binary path the
-        # client's ``_onSocketHasData`` snoop also does this for ``msgId
-        # 9``, but the protobuf path routes straight here via
-        # ``_protoNextValidId`` without touching that snoop, so this is
-        # the only update path on 213+ gateways.
+        # collide with the server-side counter. This is the only place
+        # the request ids are updated from TWS.
         if reqId > 0:
             self.ib.client.updateReqId(reqId)
 
@@ -818,8 +973,9 @@ class Wrapper(Generic[EmptyT]):
         self.ib.accountValueEvent.emit(acctVal)
 
     def accountDownloadEnd(self, _account: str):
-        # sent after updateAccountValue and updatePortfolio both finished
-        self.requests.set_result(SingletonKey("accountValues"))
+        # sent after updateAccountValue and updatePortfolio both finished;
+        # the values are in accountValues, and the request answers None
+        self.requests.set_result(SingletonKey("accountValues"), None)
 
     def accountUpdateMulti(
         self,
@@ -836,7 +992,8 @@ class Wrapper(Generic[EmptyT]):
         self.ib.accountValueEvent.emit(acctVal)
 
     def accountUpdateMultiEnd(self, reqId: int):
-        self.requests.set_result(ReqIdKey(reqId))
+        # The values are in accountValues; the request answers None.
+        self.requests.set_result(ReqIdKey(reqId), None)
 
     def accountSummary(
         self, reqId: int, account: str, tag: str, value: str, currency: str
@@ -847,7 +1004,8 @@ class Wrapper(Generic[EmptyT]):
         self.ib.accountSummaryEvent.emit(acctVal)
 
     def accountSummaryEnd(self, reqId: int):
-        self.requests.set_result(ReqIdKey(reqId))
+        # The values are in acctSummary; the request answers None.
+        self.requests.set_result(ReqIdKey(reqId), None)
 
     def updatePortfolio(
         self,
@@ -1049,8 +1207,7 @@ class Wrapper(Generic[EmptyT]):
     def completedOrder(self, contract: Contract, order: Order, orderState: OrderState):
         # ``completedStatus`` carries the post-hoc terminal state TWS
         # records for completed orders; ``status`` may be unset on this
-        # path. Fall back to ``status`` to remain backwards-compatible
-        # with older servers / decoders that only fill the latter.
+        # path. Fall back to ``status`` when it is.
         rawStatus = orderState.completedStatus or orderState.status
         terminalStatus = OrderStatus.terminalFromCompleted(rawStatus)
         if terminalStatus is None:
@@ -1186,6 +1343,30 @@ class Wrapper(Generic[EmptyT]):
                 clientId,
             )
 
+    def _noteCorrection(self, fill: Fill) -> None:
+        """Log a new execution that looks like IBKR's correction of an
+        earlier one. IBKR documents a correction as the same execution sent
+        again with an execId that differs only in the digits after the
+        final period. Its exact grammar and what follows it (commissions, a
+        changed price) are not documented, so the fill is kept as received
+        and counts in Trade.filled(); orderStatus.filled is TWS's own
+        total."""
+        base, _, revision = fill.execution.execId.rpartition(".")
+        if not base or not revision.isdigit():
+            return
+        # Combo legs and allocations can share a base, so each keeps a list.
+        siblings = self._fillsByExecIdBase.setdefault(base, [])
+        repeated = [e.execution.execId for e in siblings if _sameExecution(e, fill)]
+        siblings.append(fill)
+        if repeated:
+            self._logger.warning(
+                "Execution %s looks like a correction of %s (same execution, "
+                "execId differs after the final period). Both count in "
+                "Trade.filled(); orderStatus.filled is TWS's total.",
+                fill.execution.execId,
+                ", ".join(repeated),
+            )
+
     def execDetails(self, reqId: int, contract: Contract, execution: Execution):
         """
         This wrapper handles both live fills and responses to
@@ -1221,14 +1402,13 @@ class Wrapper(Generic[EmptyT]):
         fill = Fill(contract, execution, parkedReport or CommissionReport(), time)
         if execId not in self.fills:
             self.fills[execId] = fill
+            self._noteCorrection(fill)
         else:
             fill = self.fills[execId]
 
         if trade:
-            already_attached = any(
-                existing.execution.execId == execId for existing in trade.fills
-            )
-            if not already_attached:
+            if execId not in self._attachedExecIds:
+                self._attachedExecIds.add(execId)
                 trade.fills.append(fill)
                 logEntry = TradeLogEntry(
                     time,
@@ -1266,9 +1446,10 @@ class Wrapper(Generic[EmptyT]):
         fire the events they could not fire then, once each: the
         execution, and the commission report if it came too."""
         for execId in self._fillsAwaitingTrade.pop(trade.order.permId, []):
-            fill = self.fills[execId]
-            if execId in self._liveExecIds or fill in trade.fills:
+            if execId in self._liveExecIds or execId in self._attachedExecIds:
                 continue
+            fill = self.fills[execId]
+            self._attachedExecIds.add(execId)
             trade.fills.append(fill)
             execution = fill.execution
             trade.log.append(
@@ -1341,9 +1522,8 @@ class Wrapper(Generic[EmptyT]):
 
     def orderBound(self, permId: int, clientId: int, orderId: int):
         # IBKR's contract on this callback is ``(permId, clientId,
-        # orderId)``. Both the binary decoder (``decoder.py`` msgId 100)
-        # and the proto decoder (``_protoOrderBound``) call us with that
-        # argument order. The body stays a no-op — the wrapper has no
+        # orderId)``, and the decoder (``_protoOrderBound``) calls us with
+        # that argument order. The body stays a no-op — the wrapper has no
         # domain-side bookkeeping tied to manual-order binding — but the
         # signature follows that contract so subclasses overriding this
         # method see the values under their documented names.
@@ -1367,10 +1547,20 @@ class Wrapper(Generic[EmptyT]):
             CompositeKey("marketRule", (marketRuleId,)), priceIncrements
         )
 
-    def marketDataType(self, reqId: int, marketDataId: int):
+    def marketDataType(self, reqId: int, marketDataId: int | None):
+        """IBKR reports the type of market data it serves ``reqId`` with.
+        A message without a type reports nothing."""
         ticker = self._get_ticker(reqId)
-        if ticker:
-            ticker.marketDataType = marketDataId
+        if ticker is None or marketDataId is None:
+            return
+        try:
+            ticker.marketDataType = MarketDataType(marketDataId)
+        except ValueError:
+            self._logger.warning(
+                "unknown market data type %s for reqId %s", marketDataId, reqId
+            )
+            return
+        self.pendingTickers.add(ticker)
 
     def realtimeBar(
         self,
@@ -1616,12 +1806,7 @@ class Wrapper(Generic[EmptyT]):
             ticker.ask = shownPrice
             ticker.askSize = shownSize
         elif tickType in {4, 68}:
-            # for 'last' values, price can be valid with size=0 for updates like 'last SPX price' since SPX doesn't trade
-            # Workaround: for TICK-NYSE, it is valid to have price=-1, size=0 because it can float between -10,000 and 10,000
-            #             and it also never reports a size. As a workaround, check if ticker.close exists as a proxy for "not TICK-NYSE"
-            #             because TICK-NYSE never has open/close values populated.
-            close = ticker.close
-            if price == -1 and size == 0 and self.defaults.isPrice(close) and close > 0:
+            if self._isNoLastTrade(ticker, price, size):
                 shownPrice = self.defaultEmptyPrice
                 shownSize = self.defaultEmptySize
 
@@ -1647,6 +1832,25 @@ class Wrapper(Generic[EmptyT]):
 
         self._logTick(ticker, tickType, shownPrice, shownSize)
         self.pendingTickers.add(ticker)
+
+    def _isNoLastTrade(self, ticker: Ticker[EmptyT], price: float, size: float) -> bool:
+        """Whether a last-price tick is IBKR's marker for no last trade: a
+        price of -1 with a size of 0.
+
+        A trade has a size, so for a contract that trades the marker is
+        always the marker, whichever tick (such as the close) comes first.
+        An index (secType IND) reports its value with a size of 0, and some
+        indexes are -1 as a value: TICK-NYSE ranges from -10,000 to 10,000.
+        Those have no close. For an index, or a contract whose secType is
+        not known, -1 with size 0 is the marker only once a close above 0
+        shows the values are positive."""
+        if price != -1 or size != 0:
+            return False
+        secType = ticker.contract.secType if ticker.contract else ""
+        if secType not in {"IND", ""}:
+            return True
+        close = ticker.close
+        return self.defaults.isPrice(close) and close > 0
 
     def _logTick(
         self,
@@ -1754,7 +1958,7 @@ class Wrapper(Generic[EmptyT]):
 
         shownPrice: float | EmptyT = price
         shownSize: float | EmptyT = size
-        if price == -1 and size == 0:
+        if self._isNoLastTrade(ticker, price, size):
             shownPrice = self.defaultEmptyPrice
             shownSize = self.defaultEmptySize
 
@@ -2035,9 +2239,6 @@ class Wrapper(Generic[EmptyT]):
             # debug-level keeps the cancel race quiet.
             self._logger.debug(f"tickOptionComputation: Unknown reqId: {reqId}")
 
-    def deltaNeutralValidation(self, reqId: int, dnc: DeltaNeutralContract):
-        pass
-
     def scannerParameters(self, xml: str):
         self.requests.set_result(SingletonKey("scannerParams"), xml)
 
@@ -2178,10 +2379,8 @@ class Wrapper(Generic[EmptyT]):
         self.requests.set_result(CompositeKey("requestFA", (faDataType,)), faXmlData)
 
     def replaceFAEnd(self, _reqId: int, _text: str):
-        # No client-side waiter today; the binary path's wrap() factory
-        # silently drops this when the wrapper has no method, so we keep
-        # the proto path dispatch consistent by accepting the call as a
-        # no-op rather than raising. If a future feature wants the
+        # No client-side waiter today, so the call is accepted as a no-op
+        # rather than raising. If a future feature wants the
         # replace-FA reqId back, hook the registry settle here.
         pass
 
@@ -2284,10 +2483,10 @@ class Wrapper(Generic[EmptyT]):
         advancedOrderRejectJson: str,
         errorTime: int = 0,
     ):
-        # ``errorTime`` is wall-clock millis since epoch on TWS/Gateway
-        # >= MIN_SERVER_VER_ERROR_TIME (194); 0 on older servers. Default
-        # at the tail so callers that don't carry it (older test code,
-        # kwarg-form invocations from before v3.0) keep working.
+        # ``errorTime`` is wall-clock millis since epoch, 0 when the
+        # message has none. Default at the tail so callers that don't
+        # carry it (older test code, kwarg-form invocations from before
+        # v3.0) keep working.
         # https://interactivebrokers.github.io/tws-api/message_codes.html
         # https://ibkrcampus.com/campus/ibkr-api-page/twsapi-doc/#api-error-codes
         # reqId == -1 is the IBKR convention for a system-level error
@@ -2318,16 +2517,16 @@ class Wrapper(Generic[EmptyT]):
 
         isWarning = errorCode in _WARNING_CODES or 2100 <= errorCode < 2200
 
-        if errorCode == 110 and isRequest:
-            # whatIf request failed
+        if errorCode in _REFUSED_REQUEST_CODES and (
+            isRequest
+            or self.requests.owedReqIdKey(reqId) is not None
+            or (trade is not None and not _accepted(trade))
+        ):
+            # IBKR refused a request, or a new order it has not accepted
             isWarning = False
 
-        if (
-            errorCode == 110
-            and trade
-            and trade.orderStatus.status == OrderStatus.PendingSubmit
-        ):
-            # invalid price for a new order must cancel it
+        if streamSub is not None and errorCode in STREAM_ENDING_CODES:
+            # IBKR refused the stream, also with 321, a warning for an order
             isWarning = False
 
         if (
@@ -2386,10 +2585,22 @@ class Wrapper(Generic[EmptyT]):
                 if advancedOrderRejectJson:
                     trade.advancedError = advancedOrderRejectJson
 
-                # Errors here mean a new order is REJECTED or an existing order
-                # is server-canceled (DAY orders, margin problems). A refused
+                # A refused cancel leaves the order as it was. Any other error
+                # here means a new order is REJECTED or an existing order is
+                # server-canceled (DAY orders, margin problems). A refused
                 # modification of a live order took the warning branch above.
-                if not trade.isDone():
+                if errorCode in _REFUSED_CANCEL_CODES:
+                    # The cancel failed. The status stays as it was, which is
+                    # the local PendingCancel if TWS has not reported since
+                    # the cancel. TWS's next status says where the order
+                    # stands.
+                    logEntry = TradeLogEntry(
+                        self.lastTime, trade.orderStatus.status, msg, errorCode
+                    )
+                    trade.log.append(logEntry)
+                    self.ib.orderStatusEvent.emit(trade)
+                    trade.statusEvent.emit(trade)
+                elif not trade.isDone():
                     status = trade.orderStatus.status = OrderStatus.Cancelled
                     logEntry = TradeLogEntry(self.lastTime, status, msg, errorCode)
                     trade.log.append(logEntry)
@@ -2549,12 +2760,6 @@ class Wrapper(Generic[EmptyT]):
 
     def verifyCompleted(self, isSuccessful: bool, errorText: str):
         """3rd-party API authentication completion callback."""
-
-    def verifyAndAuthMessageAPI(self, apiData: str, xyzChallenge: str):
-        """3rd-party API auth+xyz challenge callback."""
-
-    def verifyAndAuthCompleted(self, isSuccessful: bool, errorText: str):
-        """3rd-party API auth+xyz completion callback."""
 
     def displayGroupList(self, reqId: int, groups: str):
         """TWS display-group sync — initial list."""

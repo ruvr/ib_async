@@ -2,31 +2,32 @@
 
 The tests replace the socket with a recording connection and pass the
 server's frames to the client's data handler. The handshake property
-covers every server version from MIN_SERVER_VER_PROTOBUF to
-MAX_CLIENT_VER. It sends nextValidId and managedAccounts in either order,
-each as a binary frame or a protobuf message, and then connects a second
-session after a disconnect. The disconnect tests close the socket from
-the peer side and disconnect from the client side in each connection
-state.
+runs at the newest server version the client offers. It sends
+nextValidId and managedAccounts in either order as protobuf messages,
+and then connects a second session after a disconnect. The disconnect
+tests close the socket from the peer side and disconnect from the
+client side in each connection state.
 """
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 from unittest.mock import patch
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from ib_async._server_versions import MAX_CLIENT_VER, MIN_SERVER_VER_PROTOBUF
+from ib_async._server_versions import MAX_CLIENT_VER
 from ib_async.client import Client
 from tests._property import examples
 from tests._session import (
     RecordingConnection,
     Session,
     errorFrame,
+    frame,
     handshake,
     managedAccountsFrame,
     nextValidIdFrame,
@@ -37,10 +38,7 @@ accountLists = st.lists(st.sampled_from(["DU1", "DU2", "DU3"]), min_size=1, uniq
 
 
 @given(
-    version=st.integers(MIN_SERVER_VER_PROTOBUF, MAX_CLIENT_VER),
     idFirst=st.booleans(),
-    protoId=st.booleans(),
-    protoAccounts=st.booleans(),
     orderId=st.integers(1, 10**6),
     accounts=accountLists,
     secondOrderId=st.integers(1, 10**6),
@@ -48,10 +46,7 @@ accountLists = st.lists(st.sampled_from(["DU1", "DU2", "DU3"]), min_size=1, uniq
 )
 @examples()
 def test_api_starts_after_next_valid_id_and_managed_accounts(
-    version,
     idFirst,
-    protoId,
-    protoAccounts,
     orderId,
     accounts,
     secondOrderId,
@@ -63,14 +58,14 @@ def test_api_starts_after_next_valid_id_and_managed_accounts(
     assert client.connState == Client.CONNECTING
     assert len(session.conn.sent) == 1  # the version banner
 
-    session.receive(handshake(version))
+    session.receive(handshake(MAX_CLIENT_VER))
     assert client.isConnected() and not client.isReady()
-    assert client.serverVersion() == version == client.decoder.serverVersion
+    assert client.serverVersion() == MAX_CLIENT_VER
     assert len(session.conn.sent) == 2  # startApi went out
     assert session.started == 0 and not task.done()
 
-    first = nextValidIdFrame(orderId, protoId)
-    second = managedAccountsFrame(accounts, protoAccounts)
+    first = nextValidIdFrame(orderId)
+    second = managedAccountsFrame(accounts)
     if not idFirst:
         first, second = second, first
     session.receive(first)
@@ -86,7 +81,7 @@ def test_api_starts_after_next_valid_id_and_managed_accounts(
     assert client.getReqId() == orderId + 1
 
     # A later nextValidId does not lower the request id or restart the API.
-    session.receive(nextValidIdFrame(1, protoId))
+    session.receive(nextValidIdFrame(1))
     assert client.getReqId() == orderId + 2
     assert session.started == 1
 
@@ -96,14 +91,51 @@ def test_api_starts_after_next_valid_id_and_managed_accounts(
     assert session.ended == 1 and not client.isReady()
     task = session.connect(clientId=7)
     session.receive(
-        handshake(version),
-        managedAccountsFrame(secondAccounts, protoAccounts),
-        nextValidIdFrame(secondOrderId, protoId),
+        handshake(MAX_CLIENT_VER),
+        managedAccountsFrame(secondAccounts),
+        nextValidIdFrame(secondOrderId),
     )
     assert task.done() and task.exception() is None
     assert session.started == 2 and session.ended == 1
     assert client.getReqId() == secondOrderId
     assert client.getAccounts() == secondAccounts
+
+
+@given(cuts=st.lists(st.integers(0, 1000), max_size=8))
+@examples()
+def test_the_handshake_and_api_start_survive_any_split_of_the_bytes(cuts):
+    """TCP may deliver the handshake answer, nextValidId and
+    managedAccounts in any chunks, a frame split or several together."""
+    session = Session()
+    task = session.connect(clientId=7)
+    data = (
+        handshake(MAX_CLIENT_VER)
+        + nextValidIdFrame(500)
+        + managedAccountsFrame(["DU1", "DU2"])
+    )
+    points = sorted({c % (len(data) + 1) for c in cuts} | {0, len(data)})
+    for start, end in zip(points, points[1:], strict=False):
+        session.receive(data[start:end])
+
+    assert task.done() and task.exception() is None
+    assert session.client.getReqId() == 500
+    assert session.client.getAccounts() == ["DU1", "DU2"]
+
+
+def test_a_frame_that_is_not_a_handshake_answer_is_logged_and_skipped(
+    caplog: pytest.LogCaptureFixture,
+):
+    session = Session()
+    task = session.connect()
+    with caplog.at_level(logging.ERROR, logger="ib_async.client"):
+        session.receive(frame(b"not\x00a\x00handshake\x00"))
+    assert "Not a handshake answer" in caplog.text
+    assert not session.client.isConnected()
+
+    session.receive(
+        handshake(MAX_CLIENT_VER), nextValidIdFrame(1), managedAccountsFrame(["DU1"])
+    )
+    assert task.done() and task.exception() is None
 
 
 def test_peer_close_before_connect_emits_no_events():
@@ -137,16 +169,12 @@ CLIENT_ID_IN_USE = (
 )
 
 
-@given(
-    version=st.integers(MIN_SERVER_VER_PROTOBUF, MAX_CLIENT_VER), proto=st.booleans()
-)
-@examples()
-def test_client_id_in_use_fails_connect_with_the_server_error(version, proto):
+def test_client_id_in_use_fails_connect_with_the_server_error():
     # TWS answers startApi with error 326 and closes the socket. connect
     # has no timeout here, so only the close can end it.
     session = Session()
     task = session.connect(clientId=3)
-    session.receive(handshake(version), errorFrame(-1, 326, CLIENT_ID_IN_USE, proto))
+    session.receive(handshake(MAX_CLIENT_VER), errorFrame(-1, 326, CLIENT_ID_IN_USE))
     assert not task.done()
     session.client._onSocketDisconnected("")
     session.run()
@@ -221,16 +249,17 @@ def test_server_too_old_fails_connect():
     session.receive(handshake(Client.MinClientVersion - 1))
     error = task.exception()
     assert isinstance(error, ConnectionError)
-    assert str(error) == "TWS/gateway version must be >= 972"
+    assert str(error) == (
+        "TWS / IB Gateway server version 225 is older than 226 (TWS API 10.51), "
+        "the oldest ib_async supports"
+    )
     assert session.conn.closed >= 1
 
 
 def test_error_after_api_start_does_not_mark_a_refusal():
     session = Session()
     ready(session)
-    session.receive(
-        errorFrame(-1, 1100, "Connectivity between IBKR and TWS lost.", False)
-    )
+    session.receive(errorFrame(-1, 1100, "Connectivity between IBKR and TWS lost."))
     session.client._onSocketDisconnected("")
     assert session.errors == ["Peer closed connection."]
 
@@ -241,9 +270,7 @@ def test_ib_connect_raises_client_id_in_use():
         session.ib.connectAsync("127.0.0.1", 7497, clientId=3, timeout=0)
     )
     session.run()
-    session.receive(
-        handshake(MAX_CLIENT_VER), errorFrame(-1, 326, CLIENT_ID_IN_USE, True)
-    )
+    session.receive(handshake(MAX_CLIENT_VER), errorFrame(-1, 326, CLIENT_ID_IN_USE))
     session.client._onSocketDisconnected("")
     session.run()
     error = task.exception()
@@ -266,9 +293,30 @@ def test_peer_close_after_api_ready_tears_down_once():
     assert session.errors == ["Peer closed connection."]
     assert not session.client.isReady() and not session.client.isConnected()
     with pytest.raises(ConnectionError):
-        session.client.send(1, 2)
+        session.client.reqCurrentTime()
     with pytest.raises(ConnectionError):
         session.client.getReqId()
+
+
+def test_a_request_from_a_peer_close_handler_raises() -> None:
+    """The socket is gone while the close's events run, so a request a
+    handler sends raises instead of being dropped."""
+    session = Session()
+    ready(session)
+    sent = len(session.conn.sent)
+    raised: list[str] = []
+
+    def requestOnError(_message: str) -> None:
+        try:
+            session.client.reqCurrentTime()
+        except ConnectionError as error:
+            raised.append(str(error))
+
+    session.client.apiError += requestOnError
+    session.client._onSocketDisconnected("")
+
+    assert raised == ["Not connected"]
+    assert len(session.conn.sent) == sent
 
 
 def test_client_disconnect_tears_down_once():

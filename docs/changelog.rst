@@ -4,16 +4,20 @@
 3.0
 ---
 
-Version 3.0.0 (Unreleased)
+Version 3.0.0 (2026-12-02)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The v3.0 release lands the protobuf wire-protocol migration, shifts
 financial numerics to ``Decimal | None`` end-to-end, and conforms to
-IBKR's protocol for TWS API 10.51 (TWS / Gateway server version 226).
+IBKR's protocol for TWS API 10.51 to 10.53 (TWS / Gateway server
+versions 226 to 228).
 The full upgrade guide with examples lives at ``docs/migration/v3.md``.
 
 **The most likely-to-hit changes**
 
+* ib_async connects only to TWS / IB Gateway 10.51 or later (server
+  version 226), the oldest IBKR accepts API connections from. An older
+  gateway is refused at connect, with an error naming both versions.
 * Financial numeric fields are now ``Decimal | None`` (was ``float``).
 * ``commission`` is now ``commissionAndFees`` on ``CommissionReport``
   and ``OrderState``. The legacy attribute keeps working with a
@@ -35,15 +39,12 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
 
 **Added**
 
-* **Protobuf wire protocol** alongside the legacy binary path. The
-  client emits protobuf for messages whose gate the negotiated TWS /
-  IB Gateway server version supports; falls back to binary below the
-  gate. Per-message gating means a server at version 207 uses
-  protobuf for accounts but binary for historical data, etc. The
-  binary path remains fully supported for older server versions.
+* **Protobuf wire protocol.** Every request goes out as its protobuf
+  message and every answer is read as protobuf, as TWS / IB Gateway
+  10.51 (server version 226) speaks it.
 * **14 new public methods on** ``IB``:
 
-  * ``IB.reqCurrentTimeInMillisAsync`` (server >= 213)
+  * ``IB.reqCurrentTimeInMillisAsync``
   * ``IB.setServerLogLevel``
   * ``IB.reqSoftDollarTiersAsync``
   * ``IB.reqFamilyCodesAsync``
@@ -51,9 +52,9 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
   * ``IB.cancelHistogramData`` (now settles awaiter with ``CancelledError``)
   * ``IB.queryDisplayGroups``, ``IB.subscribeToGroupEvents``,
     ``IB.updateDisplayGroup``, ``IB.unsubscribeFromGroupEvents``
-  * ``IB.cancelContractData`` (protobuf-only, server >= 215; settles awaiter)
-  * ``IB.cancelHistoricalTicks`` (protobuf-only, server >= 215; settles awaiter)
-  * ``IB.reqConfigAsync``, ``IB.updateConfigAsync`` (protobuf-only, server >= 219)
+  * ``IB.cancelContractData`` (settles awaiter)
+  * ``IB.cancelHistoricalTicks`` (settles awaiter)
+  * ``IB.reqConfigAsync``, ``IB.updateConfigAsync``
 
 * **Streams.** Every live stream is a read-only ``Stream`` of its own type
   in ``ib_async.streams``, with its ``reqId`` and exactly the data it has:
@@ -74,6 +75,14 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
   the streams on one contract. ``rerouteMktDataReqEvent`` and
   ``rerouteMktDepthReqEvent`` carry ``(stream, conId, exchange)``.
   (:issue:`247`, thanks to @wentbackward)
+* **A likely execution correction is logged.** IBKR documents a
+  correction as the same execution sent again with an execId that differs
+  only after the final period. ib_async keeps every execution as received,
+  so ``Trade.filled()`` counts both, and now logs a warning naming both
+  execIds when a new execution repeats an earlier one of the same order
+  (same contract, account, side, shares and cumulative quantity).
+  ``orderStatus.filled`` is TWS's own total. What a correction replaces is
+  not documented well enough to apply it. (:issue:`257`)
 * **``IB.qualifyContractDetails``** (and ``qualifyContractDetailsAsync``)
   qualifies contracts in place, as ``qualifyContracts`` does, and returns
   the ``ContractDetails`` each was qualified from, whose ``contract`` is
@@ -88,7 +97,7 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
 * **``IB.exerciseOptions``** takes ``manualOrderTime``, ``customerAccount``
   and ``professionalCustomer``, which the request already carried.
   (:issue:`166`, thanks to @li-plus)
-* **39 order types** in ``ib_async.ordertypes``, one constructor each, from
+* **38 order types** in ``ib_async.ordertypes``, one constructor each, from
   Market on Close, Limit on Open and Trailing Stop to Midprice, the Snap
   types, the IBKR ATS pegs and the combo types, generated with their
   documentation from one catalog. Each validates its values (an action
@@ -187,6 +196,28 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
   order's conditions also evaluate during the overnight session. Sent
   and received on the protobuf order path; ``False`` stays off the
   wire.
+* **TWS API 10.53** (server version 228). TWS / IB Gateway 10.51
+  still connects, at 226; these need 10.53:
+
+  * ``Order.includeEarly`` and ``Order.conditionsIncludeEarly``, the
+    early pre-session. On an older TWS / IB Gateway, ``placeOrder``
+    raises ``ValueError`` for them and sends nothing, as IBKR's own
+    client does, because the older server has no field for them. IBKR
+    marks ``includeOvernight`` and ``conditionsIncludeOvernight``
+    deprecated in 10.53, in favor of these; both still work.
+  * ``Ticker.comboImpliedBid`` and ``Ticker.comboImpliedAsk``, a
+    combo's bid and ask implied from its legs (tick types 112 and
+    113), with generic tick ``760`` on a combo.
+  * ``OrderState`` fields describing the order's working state:
+    ``averagePrice``, ``submittedQuantity`` and ``currentPrice``
+    (``Decimal | None``), ``brokerToClientAssignedNumber``,
+    ``exchangeToFund``, ``recentSubmitModifyTime``, ``submitTime``,
+    ``routingStrategy``, ``assignedTo``, ``trailingKey``, ``crossType``,
+    ``ticketOwnerSession`` and ``scaleProgress``.
+
+  The build pins IBKR's 10.53.01 Linux installer, since IBKR no longer
+  publishes the TWS API as a zip; ``make twsapi-unpack`` writes the
+  whole TWS API from it.
 * **``ContractDetails.settlementMethod``** (TWS API 10.49): how the
   contract settles on expiry, ``"Physical"`` or ``"Cash"``.
 * **``Execution.submitter``** (server version 198+): the identity of
@@ -244,6 +275,44 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
   trailing ``Z`` after the time, with or without a space, marks UTC
   (``20260824-20:00:12Z``); a time without it parses as before.
   (:issue:`230`, :issue:`181`)
+* **A Ticker ends with its streams.** The streams on a contract still
+  share one ``Ticker`` while any of them runs. When one ends while others
+  go on, the fields only it filled are cleared (market data the quote and
+  generic fields, tick-by-tick ``Last`` / ``AllLast`` the last trade,
+  ``BidAsk`` the quote, depth the book). When the last ends, by cancel,
+  an error that ends it or a disconnect, the Ticker's ``updateEvent`` is
+  done, it keeps its last values for whoever holds it, and
+  ``IB.ticker()`` returns None; ``IB.tickers()`` lists only live Tickers.
+  The next stream for the contract starts a new, empty Ticker. Before, a
+  cancelled Ticker stayed in the pool looking live and the next request
+  handed it back with its old prices, which stayed when IBKR sent no new
+  ones; the pool also grew with every contract ever streamed.
+  ``cancelMktDepth`` keeps the book of a Ticker it ends.
+  (:issue:`253`)
+* **``Trade.isActive()`` is True while a cancel is pending.**
+  ``OrderStatus.ActiveStates`` (orders that can still execute) now
+  includes ``PendingCancel``: IBKR says an execution may still arrive while
+  a cancel is pending, and its own clients count it as active.
+  ``isWorking()`` and ``isDone()`` are unchanged.
+* **``OptionComputation`` arithmetic keeps unknown values unknown.**
+  ``+``, ``-`` and ``*`` (spread greeks such as ``longGreeks -
+  shortGreeks``) treated a volatility, price or greek IBKR did not compute
+  as ``0``, so a spread with an unknown leg looked complete and two
+  unknown legs looked delta neutral. A result field is now ``None`` when
+  either leg's field is ``None``; computed legs combine as before. Code
+  that uses a result field in arithmetic or a comparison without checking
+  it now raises ``TypeError`` where it got a wrong number. (:issue:`260`,
+  thanks to @lucafranco1994pot-cloud)
+* **``Ticker.marketDataType`` is the type IBKR reported, or None.** It
+  was ``1`` (live) on every new Ticker before IBKR reported anything, so
+  a stream served delayed, or not yet confirmed, read as live. It is now
+  ``None`` until IBKR's MarketDataType message for the stream arrives,
+  then a ``MarketDataType`` (``LIVE``, ``FROZEN``, ``DELAYED``,
+  ``DELAYED_FROZEN``, equal to IBKR's 1 to 4), and the report fires
+  ``updateEvent``. A new market data stream starts unknown, also on a
+  Ticker a depth stream kept live. A message without a type, or with
+  one outside IBKR's four, changes nothing. (:issue:`255`, thanks to
+  @giorgi1324)
 * **``IBC`` needs ``twsVersion``**: it has no default, so ``IBC()``
   raises ``TypeError``; pass it first, ``IBC(1019)`` or ``IBC("10.19")``
   (see Fixed). IBC's start script could not run without it.
@@ -381,12 +450,128 @@ The full upgrade guide with examples lives at ``docs/migration/v3.md``.
   replacement; the Wall Street Horizon calls
   (``reqWshMetaData`` / ``reqWshEventData``) cover corporate events
   but not financial statements or ratios.
+* The text request encoder. Every request goes out as its protobuf
+  message, which TWS / IB Gateway 10.51 accepts for each of them, so
+  ``Client.send``, ``Client.useProtoBuf`` and the per-message gate
+  table ``PROTOBUF_MSG_IDS`` are gone. ``reqIds``, ``verifyRequest``
+  and ``verifyMessage`` now send their protobuf messages.
+  ``Client.verifyAndAuthRequest`` and ``verifyAndAuthMessage`` are
+  gone: IBKR has no protobuf form for them. A request on a closed
+  connection raises ``ConnectionError`` instead of being dropped by
+  the socket without a word.
+* The text message decoder. TWS / IB Gateway 10.51 sends every message
+  the library reads as protobuf, so ``Decoder.interpret``, its handler
+  table and its per-message text handlers are gone, with the
+  server-version branches they carried. The one text message still
+  read is tickEFP (EFP ticks), which has no protobuf form; any other
+  text frame is counted in ``runtimeState().counters.unknownMessages`` and
+  logged at warning level with its message id. The wrapper callbacks
+  ``deltaNeutralValidation``, ``verifyAndAuthMessageAPI`` and
+  ``verifyAndAuthCompleted`` are gone: only text messages reached
+  them.
+* ``Order`` fields that never reached TWS: ``auctionStrategy``,
+  ``eTradeOnly``, ``firmQuoteOnly``, ``nbboPriceCap``, ``faProfile``,
+  ``basisPoints`` and ``basisPointsType``, and the ``AuctionLimitOrder``
+  constructor. IBKR's Order protobuf message has no field for them, so
+  their values were never sent or received, and an ``AuctionLimitOrder``
+  went out as a plain limit order.
 
 **Fixed (silent-data-loss and wire-protocol bugs)**
 
 These were broken on v2.x against modern TWS / Gateway versions and
 are fixed in v3.0:
 
+* **A refused cancel marked the order Cancelled.** IBKR refuses a cancel
+  with 136, 137, 161 or 10148 when the order cannot be cancelled: it has
+  filled, a cancel is already pending, or it is not in a cancellable state.
+  ib_async ended the trade as Cancelled and fired ``cancelledEvent``, so a
+  fill racing the cancel fired both ``cancelledEvent`` and ``filledEvent``,
+  and an order still working left ``openTrades()``. A refused cancel now
+  leaves the trade's status unchanged (PendingCancel if TWS has not
+  reported since the cancel), logs the refusal with its code in
+  ``trade.log``, and fires ``statusEvent``; TWS's next status says
+  where the order stands. (:issue:`256`, thanks to
+  @lucafranco1994pot-cloud)
+* **A request refused with 321 never ended.** 321 ("Server error when
+  validating an API client request") was a warning so that a refused
+  modification leaves the live order working, but a what-if order, a
+  snapshot (``reqTickers``) or a data request IBKR refuses with it got
+  nothing more, and waited forever. IBKR sends it, for example, for a
+  what-if order for an incomplete contract, an unknown model name, and
+  any order while the API is in Read-Only mode; such a new order stayed
+  in ``openTrades()``. 321 now ends an in-flight request
+  (``RequestError`` with ``RaiseRequestErrors``). 321 and 110 end a new
+  order TWS has not accepted, also after a notice such as 10349 made it
+  ValidationError. TWS has accepted an order once it has sent the order
+  back or reported a status for it; such an order stays live, also
+  while TWS reports it PendingSubmit, since the refusal was of a
+  modification or a cancel. (:issue:`258`, thanks
+  to @lucafranco1994pot-cloud)
+* **A stream refused with 321 stayed registered.** IBKR refuses, for
+  example, ``reqPnL`` for an unknown model name with 321 ("Model name ''
+  is incorrect") and sends nothing more for it, but the subscription stayed
+  registered, so the corrected request was deduplicated onto it and
+  never updated. 321 now ends the stream it names, as the other
+  stream-ending codes do.
+* **Historical tick times were integers.** ``reqHistoricalTicks`` on the
+  protobuf wire answered ticks whose ``time`` was the raw epoch second,
+  though the field is a ``datetime``. Tick times are now datetimes in
+  the IB's default time zone, as bar and execution times are, and a
+  tick without attributes gets empty ``TickAttribBidAsk`` /
+  ``TickAttribLast`` instead of None.
+* **IBKR's unset values reached user objects.** A protobuf field that
+  arrives holding IBKR's unset value for its type (2147483647 in a
+  32-bit field, 9223372036854775807 in a 64-bit one,
+  1.7976931348623157e308 in a double) now reads as absent, so it
+  becomes the field's default, usually None, in every message. Before,
+  only Decimal fields were checked, and an order's ``volatilityType``,
+  a contract's ``strike``, a PnL or a margin could carry the magic
+  number. An order price equal to the unset double, also as a
+  ``Decimal``, is None and left off the wire. Combo leg prices on an
+  open order are Decimals, as their type says.
+* **A startup request that failed was dropped silently.** Connect
+  reported only the startup requests that timed out. One that failed
+  otherwise, such as a refusal raised as ``RequestError`` with
+  ``RaiseRequestErrors``, was neither logged nor counted, so connect
+  succeeded without its data even with ``raiseSyncErrors``. It is now
+  logged at error level, and with ``raiseSyncErrors`` connect raises
+  ``ConnectionError``, as documented.
+* **Return types say what each IB method returns.** Every public method
+  of ``IB`` declares its return type. ``reqAccountSummaryAsync``,
+  ``reqAccountUpdatesAsync`` and ``reqAccountUpdatesMultiAsync`` were
+  typed to answer None but answered an empty list; they answer None,
+  also on a refusal unless ``RaiseRequestErrors`` is set, and the values
+  are in ``accountSummary()`` and ``accountValues()``.
+  ``reqMatchingSymbols``, ``reqMarketRule`` and ``requestFA`` are typed
+  to answer None on their own timeout, and ``calculateImpliedVolatility``
+  and ``calculateOptionPrice`` on a refusal or their timeout, as their
+  async siblings were.
+* **Order notices and refused modifications cancelled live orders.** Three
+  notices ended the order as Cancelled: 131, whose text says the
+  sweep-to-fill flag and display size "will be ignored"; 10018, "Orders
+  use EV warning."; and 10233, "Defaults were inherited from CASH preset
+  during the creation of this order." They are now warnings. Nine
+  validation errors of the order's terms (109, 160, 163, 355, 382, 383,
+  388, 403, 10240, such as 163 for a price beyond the percentage
+  constraint of the precautionary settings) ended a modified order. TWS
+  checks a modification's terms as it does a new order's, and a refused
+  modification leaves the order working on its old terms. They now end a
+  new order and hold a modified one until TWS reports a status, as 201
+  and 134 do. So do 10311 and 10329, which TWS sends for a directly
+  routed order while the API precautionary settings do not bypass the
+  redirect warning, and 10341, "Parent order id cannot be modified."
+  (:issue:`259`, thanks to @lucafranco1994pot-cloud)
+* **IBKR's "no last trade" stayed as a last price of -1 when it came
+  before the close.** IBKR sends a last price of -1 with size 0 when
+  nothing has traded. It became the empty price only once a close above
+  0 had arrived, a check that keeps an index's -1 readings (TICK-NYSE).
+  For a contract that trades it is now the empty price whichever comes
+  first, since a trade has a size; an index, or a contract of unknown
+  type, keeps the close check. Tick-by-tick last prices follow the same
+  rule; they mapped an index's -1 to empty before. With the default
+  ``emptyPrice`` of -1 nothing changes; with another, ``last`` no longer
+  shows -1.0 and the tick log no longer records a -1 last. (:issue:`264`,
+  thanks to @marcokrueger)
 * **Dividends of 1,000 or more were lost.** IBKR's dividend tick separates
   its fields with commas and also groups a number's thousands with them,
   so ``',1,089.45,20261116,2.199'`` split into five fields, was logged as
@@ -482,6 +667,15 @@ are fixed in v3.0:
   identified by their legs, as they hash, and ``Contract.__eq__`` no
   longer counts two bags equal for their shared combo conId: it compares
   them on every field. (:issue:`236`)
+* **A spread's legs in another order got the first order's ticker.** IBKR
+  quotes a spread by its legs as listed, and may quote one order of the
+  same legs and not another. A bag hashed by its legs sorted by conId, so
+  ``reqMktData`` for the legs in another order sent nothing and returned
+  the first order's ticker, and after a cancel it returned that ticker
+  again with its old bid and ask. A bag now hashes by its legs in the
+  order given, as it already compared: each order is its own request, sent
+  as given, with its own ``Ticker``, cancelled alone. (:issue:`253`,
+  :issue:`254`, thanks to @giorgi1324)
 * **A continuous future shared its front future's market data.** A
   CONTFUT has its front contract's conId; market data was indexed by
   that conId, so ``reqMktData`` for the future after the CONTFUT returned
@@ -738,12 +932,8 @@ are fixed in v3.0:
 * **``Order._toDecimal``** filters NaN / Infinity from both float
   and Decimal inputs so a stray ``Decimal('NaN')`` from user code
   lands as ``None``.
-* **Binary path msgId framing** at server >= 201 now uses a 4-byte
-  big-endian raw integer prefix. The legacy NUL-text framing was
-  silently dropped by server 201+.
-* **Wire-boundary None-coalesce** at the protobuf converter entry
-  mirrors the binary path, which writes ``None`` as ``""``: callers
-  that stamp ``None`` onto plain-
+* **Wire-boundary None-coalesce** at the protobuf converter entry:
+  callers that stamp ``None`` onto plain-
   scalar dataclass fields (e.g. an order-preview path setting
   ``parentId = None``) now produce wire frames with the field at its
   dataclass default rather than absent, which TWS rejected as
@@ -754,14 +944,14 @@ are fixed in v3.0:
 
 * **Pinned TWS API version, single source of truth.** The version
   + SHA256 of IBKR's TWS API archive live in ``pyproject.toml``
-  under ``[tool.ib_async.twsapi]``. ``scripts/generate_protos.py``
-  fetches that exact archive from ``interactivebrokers.github.io``,
-  verifies the SHA, and caches the result under
+  under ``[tool.ib_async.twsapi]``, with the archive's URL when it is
+  not IBKR's per-version zip. ``scripts/generate_protos.py`` fetches
+  that exact archive (from 10.53, IBKR's Linux installer, read
+  without running it), verifies the SHA, and caches the result under
   ``~/.cache/ib_async/twsapi-{version}/``; only its ``.proto``
   schemas are used. CI reads the same pin and keys its cache step
-  on it. Contributors no
-  longer need a TWS install locally; ``make protos`` is
-  self-contained.
+  on it. Contributors no longer need a TWS install locally;
+  ``make protos`` is self-contained.
 * **Release engineering.** ``ib_async/_pb/`` (generated protobuf
   bindings) is gitignored. The release build regenerates the
   modules and bundles them into the sdist / wheel via the
@@ -770,10 +960,11 @@ are fixed in v3.0:
   VCS-ignored). End users
   of ``pip install ib_async`` get the bindings without needing
   ``protoc`` or ``grpcio-tools``; only the runtime ``protobuf``
-  dependency is declared. ``scripts/release.py`` orchestrates the
-  full pipeline (fetch + extract → generate → ruff + mypy → owned
-  tests → ``uv build`` → clean-venv smoke install).
-  Publishing is gated behind ``--publish``.
+  dependency is declared. ``make release`` builds and checks a
+  release (bindings, lint, tests, ``uv build``, a smoke test of the
+  wheel in an empty environment) and never uploads; ``make publish``
+  does the same, then uploads, tags and installs the release back
+  from PyPI to check it.
 * **Makefile** targets: ``make protos`` / ``make build`` /
   ``make release`` / ``make publish`` / ``make test`` /
   ``make lint`` / ``make format`` / ``make clean``.
@@ -791,171 +982,235 @@ are fixed in v3.0:
 2.0
 ---
 
-Version 2.2.0 (Unreleased)
+Version 2.2.0 (2026-12-02)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A stability and correctness release between v2.1.0 and the v3.0
-protobuf migration. The headline change is the internal architecture
-refactor that replaces ten parallel mutable dicts on ``Wrapper``
-with two typed registries plus self-managing ``Subscription``
-objects. Single source of truth for every kind of in-flight state,
-no behavioural change to the public API.
+2.2.0 is the last release of the 2.x line. It fixes order, market data,
+request and logging bugs reported since 2.1.0. Internally, the
+per-request and per-subscription dicts on ``Wrapper`` are replaced by two
+registries. Python 3.11 is now the minimum.
+
+2.x is unsupported after December 2026. From then on IBKR requires TWS /
+IB Gateway 10.51 or later, and only ib_async 3.0 supports those versions.
 
 **Added**
 
-* **``Trade.serverOrder``** — the most recent unmerged TWS-authored
-  snapshot of an order's state, with ``?`` placeholder values
-  stripped. Populated on every ``openOrder`` callback alongside the
-  existing allowlist merge into ``trade.order``. Non-breaking
-  escape hatch: callers who need a yet-to-be-allowlisted field can
-  read it directly from the raw snapshot. Existing semantics of
-  ``trade.order`` are unchanged.
-* **``IB.subscriptions()``** accessor returns the live-subscription
-  enumeration.
-* **More outbound events** emitted for matching inbound events so
-  consumers can observe lifecycle without polling.
-* **Defaults-system coverage** extended to ``realizedPNL`` and
-  ``yield_`` on the matching wrapper paths.
-* **``NewsTick``** now carries its originating ``Contract`` so
-  downstream handlers don't have to round-trip through the
-  subscription registry to identify which instrument the news
-  applies to.
+* **``Trade.serverOrder``** holds the most recent order snapshot from TWS,
+  unmerged, with ``?`` placeholder values removed. It is set on every
+  ``openOrder`` callback. ``trade.order`` still takes only an allowlist of
+  fields from TWS (see Fixed), so read ``serverOrder`` for any other field
+  TWS changes.
+* **``IB.subscriptions()``** lists every live subscription: market data,
+  tick-by-tick, market depth, real-time bars, ``keepUpToDate`` historical
+  bars, scanners and PnL.
+* **``IB.rerouteMktDataReqEvent``** and **``IB.rerouteMktDepthReqEvent``**
+  emit ``(reqId, conId, exchange)`` when IBKR reroutes a market data or
+  market depth request to another contract. (:issue:`206`)
+* **``NewsTick.contract``** holds a copy of the contract whose market data
+  subscription delivered the news tick. It is ``None`` when the reqId is
+  unknown. (:issue:`110`, :issue:`214`)
+* **``reqHistoricalSchedule``** and ``reqHistoricalScheduleAsync`` accept a
+  str ``numDays``, sent verbatim as the IBKR duration (``'2 W'``,
+  ``'6 M'``, ``'1 Y'``). An int still means days. IBKR rejects a day count
+  above one year and expects ``'1 Y'`` instead. New
+  ``barSizeSetting``, ``formatDate``, ``chartOptions`` and ``timeout``
+  (default 60 seconds) parameters. On timeout the request is cancelled and
+  an empty ``HistoricalSchedule`` is returned; before, the call could wait
+  forever. The defaults send the same request as before, and existing
+  positional calls are unchanged.
 
 **Changed**
 
-* **Internal architecture refactor**: ten
-  parallel mutable dicts on ``Wrapper`` (``_futures``, ``_results``,
-  ``_reqId2Contract``, ``reqId2Ticker``, ``ticker2ReqId``,
-  ``reqId2Subscriber``, ``reqId2PnL``, ``reqId2PnlSingle``,
-  ``pnlKey2ReqId``, ``pnlSingleKey2ReqId``) replaced with two typed
-  registries plus eight self-managing ``Subscription`` types. The public
-  ``reqId2Ticker`` and ``ticker2ReqId`` went with them; in 3.0,
-  ``IB.streams()`` and ``IB.stream(reqId)`` replace them:
-
-  * ``RequestRegistry`` owns every in-flight one-shot / singleton
-    request. Discriminated key types (``ReqIdKey``,
-    ``SingletonKey``, ``CompositeKey``, ``WhatIfKey``) prevent
-    cross-namespace lookups. Idempotent ``set_result`` /
-    ``set_error`` survive late-callback races.
-  * ``SubscriptionRegistry`` owns every long-lived live data flow
-    plus the per-contract ``Ticker`` pool. Each subscription
-    (``MktDataSub``, ``TickByTickSub``, ``MktDepthSub``,
-    ``RealTimeBarsSub``, ``HistoricalBarsSub``, ``ScannerSub``,
-    ``PnLSub``, ``PnLSingleSub``) manages its own reqId, sends its
-    own cancel, and unregisters from every index atomically on
-    ``close()``.
-
-* **Order field updates auto-track TWS** via a redesigned mutable
-  field allowlist with explicit documentation of why the allowlist
-  shape is correct for live trading (denylist failures silently
-  overwrite user-set values; allowlist failures recover via
-  ``Trade.serverOrder``).
-* **Date normalization** extended to honour the user-requested
-  timezone consistently across more wrapper callbacks.
-* **Python 3.11 minimum** (was 3.10). Drops compatibility shims for
-  older interpreters.
-* **Poetry removed; ``uv`` is the only toolchain** (2026-09-16). The
-  build backend moved from ``poetry-core`` to ``hatchling`` and the
-  ``[tool.poetry]`` table is gone; its ``include`` globs for the
-  generated ``ib_async/_pb/`` bindings are now
-  ``[tool.hatch.build]`` ``artifacts``, which bundle the same files
-  into the sdist and wheel while still building cleanly from a
-  checkout with no generated bindings on disk. ``[project]`` already
-  carried the full PEP 621 metadata, so nothing moved out of
-  ``[tool.poetry]``. The duplicate Poetry CI job is retired: both
-  workflows now use ``astral-sh/setup-uv`` with ``uv sync --frozen``
-  and ``uv run --frozen``, and ``uv.lock`` is tracked so ``--frozen``
-  has a lock to honour. README and Makefile document ``uv`` only.
+* **Snapshot market data returns a private Ticker.**
+  ``reqMktData(snapshot=True)``, ``reqTickers`` and ``reqTickersAsync``
+  return a new Ticker for each snapshot instead of the per-contract Ticker
+  shared with streaming subscriptions. It starts empty, so a read before
+  the snapshot completes sees unset values, not prices from an earlier
+  snapshot. Snapshot Tickers do not appear in ``IB.ticker()`` or
+  ``IB.tickers()``. If a streaming ``reqMktData`` subscription is already
+  live for the contract, ``reqMktData(snapshot=True)`` returns that
+  streaming Ticker and sends no request. A snapshot subscription is
+  released on ``tickSnapshotEnd`` or on a non-warning error.
+  (:issue:`223`)
+* **Repeat subscriptions return the existing one.** A second streaming
+  ``reqMktData``, ``reqTickByTickData`` with the same ``tickType``, or
+  ``reqMktDepth`` for a contract with a ``conId`` returns the live Ticker
+  and sends no request. Its other arguments, such as ``genericTickList``,
+  are ignored. Call the matching cancel method first to request again. A
+  second ``reqPnL`` or ``reqPnLSingle`` for the same account, model code
+  and conId returns the existing ``PnL`` / ``PnLSingle`` instead of
+  failing an ``assert``.
+* **One teardown for every disconnect.** ``IB.disconnect()`` and a lost
+  socket now run the same steps. Pending request futures fail with
+  ``ConnectionError``. Live subscriptions close without sending a cancel,
+  and the ``updateEvent`` of every bar list, scanner list and Ticker is set
+  done. Each trade that is not done moves to ``OrderStatus.Inactive`` with
+  a ``Disconnected`` log entry and emits ``orderStatusEvent`` and
+  ``trade.statusEvent``. Then every trade event is set done. Before,
+  ``IB.disconnect()`` left pending futures unresolved, and neither path
+  changed the status of live trades. The socket closes even if an event
+  handler raises during the teardown.
+* **Request and subscription state moved into two registries.**
+  ``Wrapper.requests`` (``RequestRegistry`` in ``ib_async/_requests.py``)
+  holds every in-flight request: its future, result container and
+  contract. Keys are typed (``ReqIdKey``, ``SingletonKey``,
+  ``CompositeKey``, ``WhatIfKey``). ``Wrapper.subscriptions``
+  (``SubscriptionRegistry`` in ``ib_async/_subscriptions.py``) holds every
+  live subscription and the per-contract Ticker pool. Each subscription
+  (``MktDataSub``, ``TickByTickSub``, ``MktDepthSub``,
+  ``RealTimeBarsSub``, ``HistoricalBarsSub``, ``ScannerSub``, ``PnLSub``,
+  ``PnLSingleSub``) sends its own cancel and leaves every index when it
+  closes. The ``IB`` method signatures are unchanged.
+* **Removed ``Wrapper`` internals.** The attributes ``_futures``,
+  ``_results``, ``_reqId2Contract``, ``tickers``, ``reqId2Ticker``,
+  ``ticker2ReqId``, ``reqId2Subscriber``, ``reqId2PnL``,
+  ``reqId2PnlSingle``, ``pnlKey2ReqId`` and ``pnlSingleKey2ReqId`` are
+  gone, as are the methods ``startReq``, ``_endReq``, ``startTicker``,
+  ``endTicker``, ``startSubscription``, ``endSubscription`` and
+  ``setEventsDone``. ``wshMetaReqId`` and ``wshEventReqId`` are renamed
+  ``_wshMetaReqId`` and ``_wshEventReqId``. Code that read these from
+  ``ib.wrapper`` should use ``IB.ticker()``, ``IB.tickers()``,
+  ``IB.subscriptions()`` or ``ib.wrapper.subscriptions``. In 3.0,
+  ``IB.streams()`` and ``IB.stream(reqId)`` replace them.
+* **Cancel methods look up the registry.** ``cancelMktData``,
+  ``cancelTickByTickData`` and ``cancelMktDepth`` find the subscription by
+  the contract's ``conId``. ``cancelRealTimeBars``,
+  ``cancelHistoricalData`` and ``cancelScannerSubscription`` find it by
+  the list's ``reqId`` and set the list's ``updateEvent`` done. All of them
+  log an error and send nothing when no live subscription matches.
+* **``Ticker`` uses ``@dataclass(slots=True)``.** Assigning an attribute
+  that ``Ticker`` does not declare now raises ``AttributeError``. Copy,
+  deepcopy, pickle and repr still work.
+* **``pendingTickersEvent`` reuses one set.** The emitted set is cleared in
+  place when the next packet arrives, where 2.1.0 created a new set.
+  Handlers that keep the set after they return must copy it.
+* **Bar and head timestamps follow ``IBDefaults.timezone``.** Intraday bar
+  dates from ``reqHistoricalData`` (including ``keepUpToDate`` updates)
+  and the result of ``reqHeadTimeStamp`` are converted to
+  ``IBDefaults.timezone``, which is UTC unless configured. A time with no
+  zone is read in the TWS login timezone when it is known, otherwise in
+  ``IBDefaults.timezone``. Daily bars stay ``date`` objects.
+  (:issue:`181`)
+* **``CommissionReport.realizedPNL``** and ``yield_`` are
+  ``IBDefaults.unset`` (NaN by default) when IBKR sends no value. They
+  were ``0.0``. (:issue:`208`)
+* **``logToFile`` and ``logToConsole`` are scoped to the ``ib_async``
+  logger.** They attach their handler to the ``ib_async`` logger instead
+  of the root logger and set that logger's level, so the application's
+  and other libraries' records are no longer captured. Records still
+  propagate to the root logger. A repeat call does not add a second
+  handler, and neither does a call when root already has an equivalent
+  handler. Both accept an optional ``fmt`` format string. (:issue:`218`)
 
 **Fixed**
 
-* **Voluntary ``IB.disconnect()``** wraps
-  ``wrapper.connectionClosed()`` in ``try/finally`` so the socket
-  closes even if a user trade-event handler raises during teardown.
-* **Redundant disconnect event** no longer fires twice on a clean
-  socket close.
-* **Scanner subscriptions release their registry indexes on cancel**
-  — previously a bare ``client.cancelScannerSubscription`` left
-  the entry behind, leaking memory across the daily server-side
-  reset.
-* **``Wrapper.connectionClosed``** iterates
-  ``list(self.trades.values())`` so user-driven side-effects on
-  trade events can't mutate the dict while it's being traversed.
-* **``reqMktDepth``** no longer clears the in-progress DOM on a
-  failed add — the prior depth book stays intact.
-* **Six ``req*Async`` methods** actively cancel their request on
-  timeout via the new ``_awaitOrTimeout`` helper instead of leaking
-  a pending future.
-* **``reqHistoricalDataAsync(keepUpToDate=True)``** closes its
-  ``HistoricalBarsSub`` on timeout.
-* **Late or replayed errors** no longer mutate already-finished
-  ``Trade`` objects (Filled/Cancelled trades are skipped by
-  ``Wrapper.error``).
-* **What-if order placement** no longer hangs on wire-level errors:
-  ``RequestRegistry.find_by_reqid`` checks both ``ReqIdKey`` and
-  ``WhatIfKey`` so a contract-details-style error reaches its
-  whatIf future.
-* **``endTicker``** drops its ``reqId2Ticker`` entry — previously
-  leaked one entry per cancel for the lifetime of the connection.
-* **Single-flight fixed-key requests** prevent orphaned futures when
-  two concurrent callers issue the same singleton request.
-* **``Decoder.historicalTicksBidAsk``** decodes its
-  ``TickAttribBidAsk`` mask bits per spec (bit 0 = bidPastLow,
-  bit 1 = askPastHigh), matching the live ``tickByTickBidAsk``
-  decoder. Previously the two flags were swapped on every historical
-  bid/ask tick.
-* **``Decoder.securityDefinitionOptionParameter``** coerces
-  ``underlyingConId`` to ``int`` before invoking the wrapper.
-* **``Decoder.execDetails``** narrows ``date | datetime`` ambiguity
-  with ``isinstance`` instead of ``typing.cast``.
-* **``Decoder.wrap()``'s exception handler** no longer references an
-  unbound ``args`` local that could mask the original error with
-  ``UnboundLocalError`` when per-field coercion itself raised.
-* **HistoricalNews return type** corrected to the actual list-of-news
-  shape (was annotated as a single news item).
-* **Error 10349** demoted from order-cancelling error to warning
-  so the order survives.
-* **``tzdata``** dependency pin relaxed from too-specific to
-  ``>=2025.2`` so existing user installs aren't unnecessarily
-  upgraded.
+* **``calculateImpliedVolatility``** and ``calculateOptionPrice`` no longer
+  send a count field in front of the options list. TWS read the count as
+  the options string, rejected the request with error 320, and the call
+  timed out. (:issue:`225`, :issue:`222`, :issue:`170`)
+* **``reqHistoricalData(formatDate=3)``** returns bars. TWS omits the year
+  from these timestamps, so parsing failed and the request timed out with
+  no bars. The year is now taken from the start and end bounds IBKR sends
+  with the data, and a ``keepUpToDate`` update is dated from the previous
+  bar. When the bounds are missing, the dates are anchored on the current
+  time and a warning is logged. New helpers: ``util.isIBShortDatetime``,
+  ``util.parseIBShortDatetimes``, and a ``year=`` keyword on
+  ``util.parseIBDatetime``, which now raises a clear error for a
+  ``formatDate=3`` value without one. (:issue:`161`)
+* **``disconnectedEvent``** fired twice on ``IB.disconnect()``. It now
+  fires once. (:issue:`207`)
+* **TWS-side order changes reach ``trade.order``.** ``openOrder`` updates
+  for a tracked order now also copy ``trailStopPrice``,
+  ``trailingPercent``, ``lmtPriceOffset``, ``adjustedOrderType``,
+  ``triggerPrice``, ``adjustedStopPrice``, ``adjustedStopLimitPrice``,
+  ``adjustedTrailingAmount`` and ``adjustableTrailingUnit``, besides
+  ``permId``, ``totalQuantity``, ``lmtPrice``, ``auxPrice``,
+  ``orderType`` and ``orderRef``. (:issue:`102`)
+* **Error 10349** ("Order TIF was set to DAY based on order preset") is a
+  warning. The order keeps working at IBKR, and the client no longer
+  marks it cancelled. (:issue:`190`)
+* **Concurrent identical requests share one result.** Concurrent calls to
+  ``reqOpenOrders``, ``reqAllOpenOrders``, ``reqCompletedOrders``,
+  ``reqPositions``, ``reqAccountUpdates``, ``reqCurrentTime``,
+  ``reqNewsProviders``, ``reqScannerParameters``,
+  ``reqMktDepthExchanges``, ``requestFA``, or ``reqMarketRule`` with the
+  same id, attach to the request already in flight. Before, the second
+  call replaced the first caller's future, and the first caller never
+  returned. A ``completedOrder`` callback that arrives after
+  ``completedOrdersEnd`` no longer raises ``KeyError``. (:issue:`216`)
+* **Errors for finished orders are ignored.** A late or repeated error
+  for a Filled or Cancelled order no longer sets its status to
+  ``ValidationError`` or sets its ``advancedError``.
+* **Cancelling market data unregisters it.** ``cancelMktData``,
+  ``cancelTickByTickData`` and ``cancelMktDepth`` left a reqId-to-Ticker
+  entry behind on every cancel, and late ticks for that reqId still
+  updated the Ticker.
+* **``reqScannerData``** releases its scanner subscription when the scan
+  completes. Before, every call left an entry behind until disconnect.
+* **``reqHistoricalData(keepUpToDate=True)``** releases its subscription
+  when it times out.
+* **Request timeouts drop the pending request.** On timeout,
+  ``reqMatchingSymbolsAsync``, ``reqMarketRuleAsync``,
+  ``calculateImpliedVolatilityAsync``, ``calculateOptionPriceAsync``,
+  ``reqHistoricalNewsAsync`` and ``requestFAAsync`` remove their request,
+  so a late reply is ignored and the next call sends a new request.
+* **``historicalTicksBidAsk``** decodes the attribute mask as IBKR
+  defines it: bit 0 is ``bidPastLow`` and bit 1 is ``askPastHigh``. The
+  two flags were swapped on every historical bid/ask tick. The live
+  ``tickByTickBidAsk`` decoder was already correct.
+* **``OptionChain.underlyingConId``** is an ``int``, as declared. It was a
+  ``str``.
+* **``execDetails``** handles an execution time that has a date only by
+  using midnight. Before, it raised and the execution was dropped.
+* **Message decoding errors** are logged with the method name and raw
+  fields. Before, a failed field conversion could be reported as an
+  ``UnboundLocalError`` instead of the real error.
+* **``reqHistoricalNews``** and ``reqHistoricalNewsAsync`` are annotated
+  as returning ``list[HistoricalNews] | None``. They were annotated as
+  returning a single ``HistoricalNews``. (:issue:`162`)
 
 **Performance**
 
-* **``Wrapper._get_ticker``** cached as a bound method, eliminating
-  per-tick attribute-lookup overhead on the dispatch hot path.
-* **``Ticker``** is ``@dataclass(slots=True)``, eliminating
-  per-attribute ``__dict__`` indirection on every tick handler.
-* **``Decoder.wrap()``** resolves ``getattr(wrapper, methodName)``
-  and the per-type converter list once at construction, removing a
-  ``getattr`` and a four-way is-comparison ternary per dispatch.
-* **``Decoder.parse()``** memoizes per-class field-coercion plans,
-  removing the ``dataclasses.fields()`` walk from every call.
-* **``defaultTimezone``** hoisted out of the historical-tick decode
-  loops.
-* **Module-level Final frozensets** ``_TICK_BY_TICK_LAST_TYPES`` /
-  ``_PEG_BENCH_ORDER_TYPES`` replace inline set literals on hot
-  paths.
-* **Module-level Final dicts** for ``Client.send`` format handlers.
-* **Typed PnL / PnL-single iterators** avoid a full subscription
-  scan.
+* The order, execution, position, portfolio and commission handlers pass
+  objects to the logger as ``%s`` arguments. The repr is built only when
+  a handler emits the record, so running at ``WARNING`` or above no
+  longer formats one on every event.
+* ``Ticker`` instances have no ``__dict__``, which makes attribute access
+  in the tick handlers faster.
+* Tick handlers look up the Ticker through a cached bound method.
+* ``Decoder.wrap()`` resolves the wrapper method and field converters once
+  when it builds a handler, not on every message.
+* ``Decoder.parse()`` caches the field coercion plan for each class.
+* The historical tick decoders read the default timezone once per
+  message instead of once per tick.
+* Constant sets and ``Client.send`` format handlers are module-level
+  constants instead of literals built on each call.
 
 **Dependency / tooling**
 
-* Minimum Python version raised to 3.11.
-* ``uv`` toolchain supported as an alternative to ``poetry``.
-* ``mypy`` no longer runs on PyPy (it was a no-op on that
-  interpreter).
+* Python 3.11 or later is required (was 3.10). Python 3.14 is listed as
+  supported.
+* ``pyproject.toml`` carries PEP 621 metadata and ``[dependency-groups]``
+  for ``dev`` and ``docs``, so the project installs with ``pip``, ``uv``
+  or Poetry. The build backend is still ``poetry-core``. The license is
+  declared as ``BSD-2-Clause``. (:issue:`204`)
+* The ``tzdata`` dependency no longer has the ``<2026.0`` upper bound, so
+  current tzdata releases install. (:issue:`209`, :issue:`210`)
+* CI runs Poetry and ``uv`` jobs on Python 3.11 to 3.14 and PyPy 3.11.
+  ``mypy`` is skipped on PyPy, where it does not run, and the ``pandas``
+  dev dependency is not installed on PyPy.
 
 **Test coverage**
 
-* Owned test suite covering decoder mask-bit fixes, slotted
-  ``Ticker`` edge cases (copy / deepcopy / pickle / repr /
-  ``__post_init__`` guard / typo enforcement), and the registry
-  lifecycle invariants.
-* Test helpers (``tests/_helpers.py``) consolidate
-  ``inject_trade()`` / ``inject_fill()`` so future tests have a
-  single place to update if ``Wrapper``'s internal trade/fill maps
-  restructure.
+* New tests cover the request and subscription registries, subscription
+  cancel and resubscribe, late callbacks, single-flight requests, the
+  disconnect teardown, what-if orders, ``Trade.serverOrder``, errors for
+  finished orders, ``NewsTick.contract``, bar timezones, ``formatDate=3``
+  bar dates, ``reqHistoricalSchedule`` durations and timeout, private
+  snapshot Tickers, log handler scoping, the historical bid/ask mask bits,
+  and slotted ``Ticker`` copy, deepcopy, pickle and repr.
+* ``tests/_helpers.py`` provides ``inject_trade()`` and ``inject_fill()``
+  for tests that need trades and fills in the wrapper.
 
 Version 2.1.0 (2025-12-06)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^

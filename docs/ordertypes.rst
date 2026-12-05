@@ -653,31 +653,6 @@ A market order at the best price on BOX; any unfilled part becomes a limit order
 - Products: OPT
 - Exchanges: BOX
 
-Auction Limit (``LMT``)
-^^^^^^^^^^^^^^^^^^^^^^^
-
-A limit order in a BOX price improvement auction.
-
-.. code-block:: python
-
-    AuctionLimitOrder("BUY", 10, 2.50, 2)
-
-.. list-table::
-   :header-rows: 1
-
-   * - Parameter
-     - Order field
-     - Meaning
-   * - ``lmtPrice``
-     - ``lmtPrice``
-     - The limit price.
-   * - ``auctionStrategy``
-     - ``auctionStrategy``
-     - 1 match, 2 improvement, 3 transparent.
-
-- Products: OPT
-- Exchanges: BOX
-
 Pegged to Stock (``PEG STK``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -1008,13 +983,30 @@ Lets the order also trigger or fill outside regular trading hours.
 Overnight session
 ^^^^^^^^^^^^^^^^^
 
-Includes overnight trading.
+Lets the order fill during the extended trading hours and the overnight session.
+
+IBKR marks includeOvernight deprecated in TWS API 10.53, in favor of includeEarly (Early pre-session). TWS / IB Gateway older than 10.53 takes only includeOvernight.
 
 .. code-block:: python
 
     LimitOrder("BUY", 100, 50.00, includeOvernight=True)
 
 - Fields: ``includeOvernight``
+- Products: STK
+- Stability: venue
+
+Early pre-session
+^^^^^^^^^^^^^^^^^
+
+Lets the order fill during the extended trading hours and the early pre-session.
+
+Needs TWS / IB Gateway 10.53 or later; placeOrder raises ValueError on an older one, which has no field for it.
+
+.. code-block:: python
+
+    LimitOrder("BUY", 100, 50.00, includeEarly=True)
+
+- Fields: ``includeEarly``
 - Products: STK
 - Stability: venue
 
@@ -1655,7 +1647,7 @@ Built
    * - ``MKT`` (``MARKET``)
      - ``MarketOrder``, ``MarketOnOpenOrder``
    * - ``LMT`` (``LIMIT``)
-     - ``LimitOrder``, ``LimitOnOpenOrder``, ``DiscretionaryOrder``, ``SweepToFillOrder``, ``BlockOrder``, ``AuctionLimitOrder``, ``IbkrAtsLimitOrder``, ``ComboLegPricesOrder``
+     - ``LimitOrder``, ``LimitOnOpenOrder``, ``DiscretionaryOrder``, ``SweepToFillOrder``, ``BlockOrder``, ``IbkrAtsLimitOrder``, ``ComboLegPricesOrder``
    * - ``STP`` (``STOP``)
      - ``StopOrder``
    * - ``STP LMT`` (``STOP LIMIT``, ``STOPLIMIT``, ``STOPLMT``, ``STPLMT``)

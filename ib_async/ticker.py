@@ -51,6 +51,23 @@ class HaltedStatus(IntEnum):
     VOLATILITY = 2
 
 
+class MarketDataType(IntEnum):
+    """The type of market data IBKR serves a request with, as it reports
+    it. :meth:`.IB.reqMarketDataType` sets the type asked for.
+
+    * ``LIVE``: streamed in real time; needs a market data subscription.
+    * ``FROZEN``: the last data recorded at the market's close.
+    * ``DELAYED``: free data, 15 to 20 minutes delayed.
+    * ``DELAYED_FROZEN``: delayed data as it stood at the close, for an
+      account without market data subscriptions.
+    """
+
+    LIVE = 1
+    FROZEN = 2
+    DELAYED = 3
+    DELAYED_FROZEN = 4
+
+
 def _new_news_deque() -> deque[NewsTick]:
     return deque(maxlen=_NEWS_MAXLEN)
 
@@ -86,6 +103,12 @@ class Ticker(Generic[EmptyT]):
     is the type of the empty values that are not numbers.
     ``defaults.isPrice`` and ``defaults.isSize`` tell a number from them.
 
+    A streamed Ticker is live while a stream feeds it; the streams on one
+    contract share it. When one stream ends while others go on, the
+    fields only it filled are cleared. When the last ends, the Ticker
+    ends: ``updateEvent`` is done, the last values stay, and the next
+    stream for the contract gets a new Ticker (see :meth:`.IB.ticker`).
+
     Events:
         * ``updateEvent`` (ticker: :class:`.Ticker`)
     """
@@ -95,7 +118,9 @@ class Ticker(Generic[EmptyT]):
     contract: Contract | None = None
     time: datetime | None = None
     timestamp: float | None = None
-    marketDataType: int = 1
+    # The type IBKR reported for the market data stream, or None until it
+    # reports one: prices can arrive first.
+    marketDataType: MarketDataType | None = None
     minTick: float | EmptyT | None = None
     bid: float | EmptyT | None = None
     bidSize: float | EmptyT | None = None
@@ -184,6 +209,10 @@ class Ticker(Generic[EmptyT]):
     oddLotAskSize: float | EmptyT | None = None
     oddLotBidExch: str = ""
     oddLotAskExch: str = ""
+    # A combo's bid and ask implied from its legs (TickType 112 and 113),
+    # with generic tick 760 on a combo, from TWS / IB Gateway 10.53.
+    comboImpliedBid: float | EmptyT | None = None
+    comboImpliedAsk: float | EmptyT | None = None
     dividends: Dividends | None = None
     ticks: list[TickData[EmptyT]] = field(default_factory=list)
     tickByTicks: list[
@@ -319,6 +348,8 @@ class Ticker(Generic[EmptyT]):
                 self.oddLotAsk = unset
                 self.oddLotBidSize = unset
                 self.oddLotAskSize = unset
+                self.comboImpliedBid = unset
+                self.comboImpliedAsk = unset
             self.created = True
 
     def __eq__(self, other):
@@ -366,6 +397,20 @@ class Ticker(Generic[EmptyT]):
         return f"{clsName}({dataclassDisplayPairs(attrs)})"
 
     __str__ = __repr__
+
+    def _clearFields(self, names: frozenset[str]) -> None:
+        """Reset the fields ``names`` to their values on a new Ticker,
+        emptying the book in place. The stream that filled them ended
+        while others go on filling this Ticker, so they would otherwise
+        look live."""
+        if not names:
+            return
+        fresh = Ticker(contract=self.contract, defaults=self.defaults)
+        for name in names:
+            if name == "dom":
+                self.dom.clear()
+            else:
+                setattr(self, name, getattr(fresh, name))
 
     def isUnset(self, value: float | EmptyT | None) -> bool:
         """Whether ``value`` is None or the ``unset`` value of ``defaults``

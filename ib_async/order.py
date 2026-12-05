@@ -70,7 +70,6 @@ class Order:
     trailStopPrice: Decimal | None = None
     trailingPercent: Decimal | None = None
     faGroup: str = ""
-    faProfile: str = ""  # obsolete
     faMethod: str = ""
     faPercentage: str = ""
     designatedLocation: str = ""
@@ -79,11 +78,7 @@ class Order:
     shortSaleSlot: int = 0
     exemptCode: int = -1
     discretionaryAmt: float = 0.0
-    eTradeOnly: bool = False
-    firmQuoteOnly: bool = False
-    nbboPriceCap: Decimal | None = None
     optOutSmartRouting: bool = False
-    auctionStrategy: int = 0
     startingPrice: Decimal | None = None
     stockRefPrice: Decimal | None = None
     delta: Decimal | None = None
@@ -105,8 +100,6 @@ class Order:
     deltaNeutralDesignatedLocation: str = ""
     continuousUpdate: bool = False
     referencePriceType: int | None = None
-    basisPoints: Decimal | None = None
-    basisPointsType: int | None = None
     scaleInitLevelSize: int | None = None
     scaleSubsLevelSize: int | None = None
     scalePriceIncrement: Decimal | None = None
@@ -149,9 +142,12 @@ class Order:
     conditions: list[OrderCondition] = field(default_factory=list)
     conditionsCancelOrder: bool = False
     conditionsIgnoreRth: bool = False
-    # Let conditions also evaluate during the overnight session. Only
-    # the protobuf order path carries it; the text wire has no slot.
+    # Let conditions also evaluate during the overnight session. IBKR
+    # marks it deprecated in 10.53, in favor of conditionsIncludeEarly.
     conditionsIncludeOvernight: bool = False
+    # Let conditions also evaluate during the early pre-session. Needs
+    # TWS / IB Gateway 10.53 (server version 228).
+    conditionsIncludeEarly: bool = False
     extOperator: str = ""
     # Attached-order (stop-loss / profit-take) cross-references. The wire
     # ships them on the ``PlaceOrderRequest.attachedOrders`` sub-message
@@ -188,14 +184,16 @@ class Order:
     competeAgainstBestOffset: Decimal | None = None
     midOffsetAtWhole: Decimal | None = None
     midOffsetAtHalf: Decimal | None = None
-    # Compliance / origination fields IBKR added in the 195-198 gate
-    # window. Read on receive (binary ``openOrder`` / protobuf
-    # ``OpenOrder``), written on send (binary ``placeOrder``) when the
-    # negotiated server supports the respective gate.
+    # Compliance / origination fields. Read on receive, written on send.
     customerAccount: str = ""
     professionalCustomer: bool = False
     bondAccruedInterest: Decimal | None = None
+    # Fill during the extended trading hours and the overnight session.
+    # IBKR marks it deprecated in 10.53, in favor of includeEarly.
     includeOvernight: bool = False
+    # Fill during the extended trading hours and the early pre-session.
+    # Needs TWS / IB Gateway 10.53 (server version 228).
+    includeEarly: bool = False
     # ``manualOrderIndicator`` pairs with ``extOperator`` for CME-tagged
     # placements. ``None`` means unset; the wire encoder skips the
     # field at send time.
@@ -285,12 +283,13 @@ def finiteDecimal(
     ``Decimal('Infinity')``, a bool, and a non-numeric string all return
     ``None``. ``None`` means unset, so ``if order.lmtPrice:`` checks stay
     correct. A ``Decimal('NaN')`` would be truthy, pass that check, and
-    corrupt the wire message.
+    corrupt the wire message. IBKR's unset double (``UNSET_DOUBLE``)
+    returns ``None`` too, as in :func:`decimalOrInfinity`.
     """
     if value is None or value == "":
         return None
     if isinstance(value, Decimal):
-        return value if value.is_finite() else None
+        return value if _isDecimalValue(value) else None
     if isinstance(value, bool):
         return None  # True is no price
     if isinstance(value, numbers.Integral):
@@ -299,7 +298,12 @@ def finiteDecimal(
         result = Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return None
-    return result if result.is_finite() else None
+    return result if _isDecimalValue(result) else None
+
+
+def _isDecimalValue(number: Decimal) -> bool:
+    """Whether ``number`` is a value: finite and not IBKR's unset double."""
+    return number.is_finite() and float(number) != UNSET_DOUBLE
 
 
 # competeAgainstBestOffset for a Pegged to Best order that competes up to the
@@ -397,13 +401,15 @@ class OrderStatus:
     # broker-reported Inactive, which is a terminal rejection.
     UncertainStates: ClassVar[frozenset[str]] = frozenset(["Disconnected"])
 
-    # order is capable of executing at sometime in the future
+    # order is capable of executing at sometime in the future, including
+    # while a cancel is pending (IBKR: an execution may still arrive)
     ActiveStates: ClassVar[frozenset[str]] = frozenset(
         [
             "PendingSubmit",
             "ApiPending",
             "PreSubmitted",
             "Submitted",
+            "PendingCancel",
             "ValidationError",
             "ApiUpdate",
         ]
@@ -516,6 +522,21 @@ class OrderState:
     orderAllocations: list[OrderAllocation] = field(default_factory=list)
     completedTime: str = ""
     completedStatus: str = ""
+    # The order's working state, sent by TWS / IB Gateway 10.53 and later.
+    # IBKR's schema describes each in a few words and no more.
+    averagePrice: Decimal | None = None  # the average fill price
+    submittedQuantity: Decimal | None = None  # the quantity submitted
+    currentPrice: Decimal | None = None  # the current price of the order
+    brokerToClientAssignedNumber: str = ""
+    exchangeToFund: str = ""
+    recentSubmitModifyTime: str = ""  # when last submitted or modified
+    submitTime: str = ""
+    routingStrategy: str = ""
+    assignedTo: str = ""  # the user or desk the order is assigned to
+    trailingKey: str = ""
+    crossType: str = ""
+    ticketOwnerSession: str = ""
+    scaleProgress: int | None = None  # the progress of a scale order
     # whatIf previews only: the broker's REFUSAL of the preview, which arrives
     # as an error reply instead of an openOrder answer (e.g. 201 "Order
     # rejected - reason:MARGIN CALCULATION IS NOT SUPPORTED FOR THIS
@@ -746,6 +767,11 @@ class Trade:
         share quantity yet — never ``None``, since "the trade has
         zero shares filled so far" is a definite answer that user
         code can do arithmetic on.
+
+        Every execution of the order counts (for a combo, those of the bag
+        itself), including one IBKR sends as a correction of an earlier one
+        (an execId differing only after the final period; ib_async logs a
+        warning for it). ``orderStatus.filled`` is TWS's own total.
         """
         fills = self.fills
         if self.contract.secType == "BAG":
@@ -870,7 +896,8 @@ def _scalar(
     """The scalar type an Order field annotated ``hint`` holds (Decimal,
     float, int, bool or str), if any."""
     kinds = get_args(hint) or (hint,)
-    return next((t for t in (Decimal, float, int, bool, str) if t in kinds), None)
+    held = [t for t in (Decimal, float, int, bool, str) if t in kinds]
+    return held[0] if held else None
 
 
 # The scalar type each scalar Order field holds, by field; resolved here,
@@ -885,5 +912,5 @@ ORDER_FIELD_TYPES: Mapping[str, OrderScalar] = MappingProxyType(
 )
 # The Decimal fields, which Order.__post_init__ coerces.
 _DECIMAL_FIELDS: tuple[str, ...] = tuple(
-    name for name, scalar in ORDER_FIELD_TYPES.items() if scalar is Decimal
+    [name for name, scalar in ORDER_FIELD_TYPES.items() if scalar is Decimal]
 )

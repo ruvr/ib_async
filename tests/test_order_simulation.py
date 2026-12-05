@@ -25,6 +25,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 import ib_async as ibi
 from ib_async import CommissionReport, Fill, OrderStatus, Trade
 from ib_async.util import getLoop
+from ib_async.wrapper import _REFUSED_CANCEL_CODES
 from tests._property import machine
 from tests._sim import CONTRACT, PlacedOrder, SimulatedTws
 
@@ -111,7 +112,11 @@ class OrderSimulation(RuleBasedStateMachine):
         self.tracked: list[Tracked] = []
         self.epoch = 0
         # The other client's order ids start where this client's do.
-        self.otherIds = iter(range(1000, 10**6))
+        self.lastOtherId = 999
+
+    def newOtherId(self) -> int:
+        self.lastOtherId += 1
+        return self.lastOtherId
 
     @property
     def ib(self) -> ibi.IB:
@@ -194,7 +199,7 @@ class OrderSimulation(RuleBasedStateMachine):
             if limit
             else ibi.MarketOrder("SELL", quantity)
         )
-        placed = self.tws.otherClientOrder(OTHER_CLIENT, next(self.otherIds), order)
+        placed = self.tws.otherClientOrder(OTHER_CLIENT, self.newOtherId(), order)
         self.tws.acknowledge(placed)
         trade = self.ib.wrapper.trades[(OTHER_CLIENT, placed.orderId)]
         assert trade.order.clientId == OTHER_CLIENT
@@ -220,7 +225,7 @@ class OrderSimulation(RuleBasedStateMachine):
         if not self.tws.connected:
             return
         order = ibi.LimitOrder("SELL", quantity, 50.00)
-        placed = self.tws.otherClientOrder(OTHER_CLIENT, next(self.otherIds), order)
+        placed = self.tws.otherClientOrder(OTHER_CLIENT, self.newOtherId(), order)
         execId = self.tws.fill(placed, Decimal(1), reportFirst=reportFirst)
         seen: list[tuple[str, str]] = []
 
@@ -324,6 +329,21 @@ class OrderSimulation(RuleBasedStateMachine):
         self.tws.rejectOrder(tracked.placed)
         tracked.ended = "rejected"
 
+    @rule(data=st.data(), code=st.sampled_from(sorted(_REFUSED_CANCEL_CODES)))
+    def tws_refuses_cancel(self, data: st.DataObject, code: int) -> None:
+        """TWS refuses a cancel this client sent. The order is unchanged,
+        working or already ended, and no status follows, so the model does
+        not change."""
+        candidates = [
+            t
+            for t in self.tracked
+            if t.clientCancelled and t.epoch == self.epoch and not t.otherClient
+        ]
+        if not candidates or not self.tws.connected:
+            return
+        tracked = self.pick(data, candidates)
+        self.tws.refuseCancel(tracked.placed, code)
+
     @rule(data=st.data(), code=st.sampled_from([201, 439, 440]))
     def tws_refuses_modification(self, data: st.DataObject, code: int) -> None:
         """TWS refuses an unanswered modification of an acknowledged order.
@@ -408,6 +428,8 @@ class OrderSimulation(RuleBasedStateMachine):
             )
             assert trade.isDone() == (t.ended in ("filled", "cancelled", "rejected"))
             assert trade.isUncertain() == (t.ended == "disconnected")
+            # A pending cancel is active: an execution can still arrive.
+            assert trade.isActive() == (not trade.isDone() and not trade.isUncertain())
             assert trade.log, trade
             assert trade.log[-1].status == trade.orderStatus.status, trade.log[-1]
 
@@ -454,7 +476,7 @@ class OrderSimulation(RuleBasedStateMachine):
         self.trades_in_expected_state()
         self.fills_match_and_are_delivered_once()
         self.ib_views_match_trades()
-        assert all(t.trade.isDone() or t.trade.isUncertain() for t in self.tracked)
+        assert all([t.trade.isDone() or t.trade.isUncertain() for t in self.tracked])
         assert self.ib.openTrades() == []
 
     def tws_acknowledges_one(self, tracked: Tracked) -> None:
