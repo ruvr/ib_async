@@ -63,7 +63,6 @@ jobs:
           path: ib_async/_pb/
           if-no-files-found: error
 
-
   release:
     name: release-uv (${{ matrix.python-version }})
     runs-on: ubuntu-latest
