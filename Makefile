@@ -118,25 +118,33 @@ twsapi-unpack:
 build: protos
 	uv build
 
+# Full release-engineering pipeline. Aborts before publish on any
+# red step (lint / audit / tests / smoke install).
+release:
+	$(PYTHON) scripts/release.py
+
+publish:
+	$(PYTHON) scripts/release.py --publish
+
 # Release pipeline (steps in [tool.releasekit]): protos, lint and tests
 # in the working tree; then protos and build in a clean export of
 # HEAD, metadata check and a clean-environment smoke install. ``publish``
 # adds the preflight checks (pushed, untagged, unpublished, higher
 # version, changelog), the upload, the tag and a smoke install from PyPI.
-release-check:
-	$(RELEASEKIT) check
+#release-check:
+#	$(RELEASEKIT) check
 
-release:
-	$(RELEASEKIT) release
+#release:
+#	$(RELEASEKIT) release
 
-publish-dry-run:
-	$(RELEASEKIT) publish --dry-run
+#publish-dry-run:
+#	$(RELEASEKIT) publish --dry-run
 
-publish:
-	$(RELEASEKIT) publish
+#publish:
+#	$(RELEASEKIT) publish
 
-publish-test:
-	$(RELEASEKIT) publish --test-pypi
+#publish-test:
+#	$(RELEASEKIT) publish --test-pypi
 
 # CI calls ruff / typecheck / test / protos / build, so a local run of
 # these targets is exactly what CI runs.

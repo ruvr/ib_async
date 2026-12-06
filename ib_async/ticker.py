@@ -576,16 +576,18 @@ class Tickfilter(Op):
         """
         return VolumeBars(volume, self, maxBars)
 
-
     def valuebars(
-        self, dollar_value: Decimal | float, multiplier: int = 0, maxBars: int | None = None
+        self,
+        dollar_value: Decimal | float,
+        multiplier: int = 0,
+        maxBars: int | None = None,
     ) -> ValueBars:
         """
         Aggregate the ticks into bars of at least ``dollar_value`` each: a bar
         completes with the tick that brings it to ``dollar_value``, which can
         take it past (a tick is not split).
 
-        Dollar value means the sum of price × size, so a bar's dollar value is the total money traded in it. 
+        Dollar value means the sum of price × size, so a bar's dollar value is the total money traded in it.
         A bar with no tick has no dollar value; without a previous close (no tick yet) there is no bar. Ticks without a price (a midpoint without a bid and ask) are skipped.
 
         Emits each completed :class:`~ib_async.objects.RealTimeBar`; see
@@ -618,6 +620,7 @@ class Tickfilter(Op):
                 them by default.
         """
         return RangeBars(range, self, maxBars)
+
 
 @event_class
 class Midpoints(Tickfilter):
@@ -940,11 +943,17 @@ class ValueBars(_Bars):
     _multiplier: Decimal = Decimal(1)
 
     def __init__(
-        self, dollar_value: Decimal | float, multiplier: int = 0, source=None, maxBars: int | None = None
+        self,
+        dollar_value: Decimal | float,
+        multiplier: int = 0,
+        source=None,
+        maxBars: int | None = None,
     ):
         positive = _positiveVolume(dollar_value)
         if positive is None:
-            raise ValueError(f"a value bar has a positive basis point value, not {dollar_value!r}")
+            raise ValueError(
+                f"a value bar has a positive basis point value, not {dollar_value!r}"
+            )
         self._dollar_value = positive
         self._multiplier = Decimal(multiplier)
         _Bars.__init__(self, source, maxBars)
@@ -959,9 +968,7 @@ class RangeBars(_Bars):
 
     _basis_point_range: Decimal = Decimal(0)
 
-    def __init__(
-        self, range: Decimal | float, source=None, maxBars: int | None = None
-    ):
+    def __init__(self, range: Decimal | float, source=None, maxBars: int | None = None):
         positive = _positiveVolume(range)
         if positive is None:
             raise ValueError(f"a range bar has a positive range, not {range!r}")
@@ -969,6 +976,7 @@ class RangeBars(_Bars):
         _Bars.__init__(self, source, maxBars)
 
     def _isComplete(self, builder: _BarBuilder) -> bool:
+        if builder.open is None or builder.high is None or builder.low is None:
+            return False
         _max_bar_size = (builder.open * self._basis_point_range) / Decimal(10000.0)
         return (builder.high - builder.low) >= _max_bar_size
-

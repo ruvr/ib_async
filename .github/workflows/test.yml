@@ -66,8 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version:
-          ["3.13", "3.14", "3.15"]
+        python-version: ["3.13", "3.14", "3.15"]
     env:
       # Every `uv` command (and so every make target) uses this interpreter
       # and the committed lock file.

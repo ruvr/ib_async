@@ -3,7 +3,7 @@ name: release
 on:
   push:
     tags:
-      - 'v*' # Triggers the workflow whenever you push a version tag like v1.0.0
+      - "v*" # Triggers the workflow whenever you push a version tag like v1.0.0
 
 # Protobuf bindings under ib_async/_pb/ are gitignored — generated
 # at build/dev/CI time. The version + SHA256 of IBKR's TWS API
