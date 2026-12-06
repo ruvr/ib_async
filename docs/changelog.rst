@@ -1,6 +1,56 @@
 ``ib_async`` Changelog
 ======================
 
+3.1
+---
+
+Version 3.1.0 (Unreleased)
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+**Added**
+
+* ``IB.placeOrderEvent`` (trade, order) fires on every ``placeOrder``,
+  new order or modification, right after it is sent, with the exact
+  order that was sent. A modification leaves ``trade.order`` on the
+  terms TWS last acknowledged until TWS echoes the change, so the
+  event's order is the only place the new terms can be read when the
+  modification is sent.
+* ``util.dataclassDelta(before, after)`` renders what changed between two
+  states of one dataclass record under the ``dataclassRepr`` display
+  policy: ``name=old→new``, nested records as ``name.field=old→new``, a
+  list that only grew as ``name+=[...]``, and ``name=old→unset`` for a
+  field that stopped carrying information.
+* ``IB.cancelAccountSummary()`` cancels the account summary
+  subscription. It appears in ``IB.streams()`` as an
+  ``AccountSummaryStream``, and ``runtimeState().subscriptions`` counts
+  it as ``accountSummary``.
+
+**Changed**
+
+* A date or datetime field in a dataclass repr prints as ISO 8601
+  (``time=2026-12-03T10:19:25.602748-05:00``) instead of its constructor
+  call (``time=datetime.datetime(2026, 12, 3, 10, 19, 25, 602748,
+  tzinfo=...)``): the same instant to the microsecond, with its UTC
+  offset, in about a third of the width. Code that ``eval``'d a repr
+  containing a datetime must parse it with ``datetime.fromisoformat``.
+
+**Fixed**
+
+* **Account summary subscriptions piled up until TWS refused them with
+  322.** IBKR keeps sending an account summary until it is cancelled
+  and allows two at a time. ib_async never cancelled one: every
+  ``reqAccountSummary`` added a subscription, and the connection
+  restored notices 1101 and 1102 each started one more, even for an
+  application that never asked for the account summary. Two nightly
+  1102 notices filled the limit, and the next request failed with
+  "Maximum number of account summary requests exceeded". The account
+  summary is now one subscription per connection: ``accountSummary()``
+  subscribes on its first call, a new request cancels the live one
+  first, and a refused request leaves none. 1102 ("data maintained")
+  sends nothing, as IBKR says the requests are kept; 1101 ("data
+  lost") sends again only a subscription the connection holds.
+  (:issue:`265`, thanks to @jiema)
+
 3.0
 ---
 
