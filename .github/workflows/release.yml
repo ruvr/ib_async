@@ -15,9 +15,59 @@ on:
 # release pipeline so all three operate on identical bytes.
 
 jobs:
+  # The protobuf bindings are plain Python and the same for every
+  # interpreter. This job generates them once and shares them with the
+  # test jobs. The generator (grpcio-tools) has no wheels for PyPy or
+  # the newest CPython, so it would otherwise compile from source in
+  # those jobs.
+  protos:
+    name: protobuf bindings
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.13"
+      UV_FROZEN: "1"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.2
+
+      - name: Read TWS API version pin
+        id: twsapi
+        shell: bash
+        # Single source of truth: pyproject.toml [tool.ib_async.twsapi].
+        # Cache key derives from the pinned version so a bump
+        # automatically invalidates the cache without manual steps.
+        run: |
+          v=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["tool"]["ib_async"]["twsapi"]["version"])')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache TWS API archive
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ib_async/twsapi-${{ steps.twsapi.outputs.version }}
+          key: twsapi-${{ steps.twsapi.outputs.version }}
+
+      - name: Generate protobuf bindings
+        run: make protos
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pb-bindings
+          path: ib_async/_pb/
+          if-no-files-found: error
+
+
   release:
     name: release-uv (${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    needs: protos
     permissions:
       contents: write # Crucial permission required to create and upload to a GitHub Release
     strategy:
@@ -54,9 +104,15 @@ jobs:
           path: ~/.cache/ib_async/twsapi-${{ steps.twsapi.outputs.version }}
           key: twsapi-${{ steps.twsapi.outputs.version }}
 
+      - name: Download the protobuf bindings from the protos job
+        uses: actions/download-artifact@v8
+        with:
+          name: pb-bindings
+          path: ib_async/_pb/
+
       - name: Build wheel + sdist with bundled protos
         run: |
-          uv sync --group dev
+          uv sync --all-groups
           make release
 
       - name: Clean-venv install + import smoke test
