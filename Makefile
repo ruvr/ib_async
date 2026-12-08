@@ -16,7 +16,7 @@ PB_DIR := ib_async/_pb
 RELEASEKIT ?= releasekit
 # Markdown, YAML and JSON formatting. The version is pinned so local runs
 # and CI format the same way.
-PRETTIER ?= npx --yes prettier@3.9.10
+PRETTIER ?= npx --yes prettier@3.10.2
 PRETTIER_FILES := git ls-files -z "*.md" "*.yml" "*.yaml" "*.json"
 
 # test: per-test limit, and extra `uv run` arguments. To test against a
@@ -153,6 +153,7 @@ ruff:
 	uv run ruff format --check .
 	$(PYTHON) scripts/generate_ordertypes.py --check
 	$(PYTHON) scripts/generate_datarequests.py --check
+	$(PYTHON) scripts/check_wire_fields.py --check
 
 # tests/typecheck_*.py are static pins: mypy checks them, pytest never runs them.
 typecheck:

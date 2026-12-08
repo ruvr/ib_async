@@ -1,11 +1,14 @@
 name: docs
+# Publishes the documentation of a release: it runs when a release tag (v*)
+# is pushed, so the site always describes a released version and never
+# unreleased work on main. workflow_dispatch publishes a release tag again
+# (choose the tag as the ref); any other ref, or a tag not on main, is
+# refused before anything is built.
 on:
   push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,13 +26,27 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check the ref is a release tag on main
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *)
+              echo "::error::documentation is published from a release tag (v*), not $GITHUB_REF"
+              exit 1
+              ;;
+          esac
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: 3.12
 
       - name: Install uv toolchain
-        uses: astral-sh/setup-uv@v10.3.2
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install dependencies
         run: |
@@ -48,11 +65,9 @@ jobs:
           uv run --frozen sphinx-build -b html docs html
 
       - name: Upload documentation artifact
-        if: ${{ github.event_name == 'push' }}
         uses: actions/upload-pages-artifact@v5
         with:
           path: html
 
       - name: Deploy documentation
-        if: ${{ github.event_name == 'push' }}
         uses: actions/deploy-pages@v5

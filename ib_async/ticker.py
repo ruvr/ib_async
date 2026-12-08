@@ -603,10 +603,10 @@ class Tickfilter(Op):
         return ValueBars(dollar_value, multiplier, self, maxBars)
 
     def rangebars(
-        self, range: Decimal | float, maxBars: int | None = None
+        self, bp_range: Decimal | float, maxBars: int | None = None
     ) -> RangeBars:
         """
-        Aggregate the ticks into bars of max ``range`` in basis points each: a bar
+        Aggregate the ticks into bars of max ``bp_range`` in basis points each: a bar
         completes with the tick that brings it to a basis point ``range`` size, which can
         take it past (a tick is not split).
 
@@ -614,12 +614,12 @@ class Tickfilter(Op):
         :class:`BarList` for ``bars`` and its ``updateEvent``.
 
         Args:
-            range: The range of a bar in basis points.
+            bp_range: The range of a bar in basis points.
             maxBars: Keep at most this many completed bars in ``bars``,
                 besides the one in progress, dropping the oldest; all of
                 them by default.
         """
-        return RangeBars(range, self, maxBars)
+        return RangeBars(bp_range, self, maxBars)
 
 
 @event_class
@@ -968,10 +968,10 @@ class RangeBars(_Bars):
 
     _basis_point_range: Decimal = Decimal(0)
 
-    def __init__(self, range: Decimal | float, source=None, maxBars: int | None = None):
-        positive = _positiveVolume(range)
+    def __init__(self, bp_range: Decimal | float, source=None, maxBars: int | None = None):
+        positive = _positiveVolume(bp_range)
         if positive is None:
-            raise ValueError(f"a range bar has a positive range, not {range!r}")
+            raise ValueError(f"a range bar has a positive range, not {bp_range!r}")
         self._basis_point_range = positive
         _Bars.__init__(self, source, maxBars)
 

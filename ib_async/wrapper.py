@@ -1100,7 +1100,11 @@ class Wrapper(Generic[EmptyT]):
         self.requests.set_result(ReqIdKey(reqId))
 
     def pnl(
-        self, reqId: int, dailyPnL: float, unrealizedPnL: float, realizedPnL: float
+        self,
+        reqId: int,
+        dailyPnL: float | None,
+        unrealizedPnL: float | None,
+        realizedPnL: float | None,
     ):
         sub = self.subscriptions.get_sub(reqId)
         if not isinstance(sub, PnLSub):
@@ -1116,10 +1120,10 @@ class Wrapper(Generic[EmptyT]):
         self,
         reqId: int,
         pos: Decimal | None,
-        dailyPnL: float,
-        unrealizedPnL: float,
-        realizedPnL: float,
-        value: float,
+        dailyPnL: float | None,
+        unrealizedPnL: float | None,
+        realizedPnL: float | None,
+        value: float | None,
     ):
         sub = self.subscriptions.get_sub(reqId)
         if not isinstance(sub, PnLSingleSub):
@@ -1564,20 +1568,7 @@ class Wrapper(Generic[EmptyT]):
             return
         self.pendingTickers.add(ticker)
 
-    def realtimeBar(
-        self,
-        reqId: int,
-        time: int,
-        open_: Decimal | None,
-        high: Decimal | None,
-        low: Decimal | None,
-        close: Decimal | None,
-        volume: Decimal | None,
-        wap: Decimal | None,
-        count: int,
-    ):
-        dt = datetime.fromtimestamp(time, self.defaultTimezone)
-        bar = RealTimeBar(dt, open_, high, low, close, volume, wap, count)
+    def realtimeBar(self, reqId: int, bar: RealTimeBar):
         sub = self.subscriptions.get_sub(reqId)
         if not isinstance(sub, RealTimeBarsSub):
             return
@@ -1593,12 +1584,9 @@ class Wrapper(Generic[EmptyT]):
 
         # ``formatDate=3`` omits the year (``MMdd HH:MM:SS <tz>``), so a
         # bar cannot be dated on its own. Keep the wire string and date
-        # the whole ascending run in ``historicalDataEnd`` -- the first
-        # point where IB's response bounds are in hand on every
-        # transport: below server version 196 they ride in the bar frame
-        # itself, from 196 they arrive as their own frame, and the
-        # protobuf ``HistoricalData`` message carries only ``reqId`` plus
-        # bars with the bounds in ``HistoricalDataEnd``.
+        # the whole ascending run in ``historicalDataEnd``: the
+        # ``HistoricalData`` message carries only ``reqId`` and bars, and
+        # IBKR's response bounds arrive in ``HistoricalDataEnd``.
         if not (isinstance(bar.date, str) and isIBShortDatetime(bar.date)):
             bar.date = self._normalizeDatetime(parseIBDatetime(bar.date))  # type: ignore[arg-type]
 
@@ -1754,13 +1742,13 @@ class Wrapper(Generic[EmptyT]):
         self,
         reqId: int,
         tickType: int,
-        price: float,
+        price: float | None,
         size: float,
         attrib: TickAttrib | None = None,
     ):
-        # ``attrib`` carries canAutoExecute / pastLimit / preOpen flags
-        # decoded from the wire ``attrMask`` bitfield. Default ``None``
-        # for backwards compat with callers that pre-date v3.0.
+        # ``attrib`` carries the canAutoExecute / pastLimit / preOpen flags
+        # decoded from the wire ``attrMask`` bitfield; None when the caller
+        # has none.
         ticker = self._get_ticker(reqId)
         if not ticker:
             # Stray tick after :meth:`IB.cancelMktData` is normal — TWS
@@ -1769,11 +1757,13 @@ class Wrapper(Generic[EmptyT]):
             self._logger.debug(f"priceSizeTick: Unknown reqId: {reqId}")
             return
 
-        # Per-quote attribute flags: pastLimit / preOpen / canAutoExecute.
-        # Overwriting a single slot keeps the hot path O(1); historical
-        # per-tick attrib remains available via the ``ticks`` log if a
-        # strategy needs the time series. ``attrib is None`` skips —
-        # legacy wire frames pre-181 don't emit attrMask.
+        if price is None:
+            # IBKR sent no price: the tick has nothing to show. A price of
+            # 0 would read as a real one.
+            return
+
+        # The flags of the last price tick; without ``attrib`` the Ticker
+        # keeps the flags it has.
         if attrib is not None:
             ticker.tickAttrib = attrib
 
@@ -1946,7 +1936,7 @@ class Wrapper(Generic[EmptyT]):
         reqId: int,
         tickType: int,
         time: int,
-        price: float,
+        price: float | None,
         size: float,
         tickAttribLast: TickAttribLast,
         exchange,
@@ -1956,6 +1946,10 @@ class Wrapper(Generic[EmptyT]):
         if not ticker:
             # Stray tick after :meth:`IB.cancelTickByTickData`.
             self._logger.debug(f"tickByTickAllLast: Unknown reqId: {reqId}")
+            return
+
+        if price is None:
+            # IBKR sent no price: a price of 0 would read as a trade at 0.
             return
 
         shownPrice: float | EmptyT = price
@@ -2088,9 +2082,11 @@ class Wrapper(Generic[EmptyT]):
                 f"tickString with tickType {tickType}: malformed value: {value!r}"
             )
 
-    def tickGeneric(self, reqId: int, tickType: int, value: float):
+    def tickGeneric(self, reqId: int, tickType: int, value: float | None):
         ticker = self._get_ticker(reqId)
-        if not ticker:
+        if not ticker or value is None:
+            # Without a value the tick has nothing to show; 0 would read as
+            # a real value, and as "not halted" for the halted ticks.
             return
 
         try:
@@ -2129,13 +2125,19 @@ class Wrapper(Generic[EmptyT]):
         self.pendingTickers.add(ticker)
 
     def tickReqParams(
-        self, reqId: int, minTick: float, bboExchange: str, snapshotPermissions: int
+        self,
+        reqId: int,
+        minTick: float | None,
+        bboExchange: str,
+        snapshotPermissions: int,
     ):
         ticker = self._get_ticker(reqId)
         if not ticker:
             return
 
-        ticker.minTick = minTick
+        # None: IBKR sent no min tick, and the Ticker keeps the one it has.
+        if minTick is not None:
+            ticker.minTick = minTick
         ticker.bboExchange = bboExchange
         ticker.snapshotPermissions = snapshotPermissions
 
