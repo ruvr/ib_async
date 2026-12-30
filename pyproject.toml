@@ -249,21 +249,21 @@ select = [
   # exempt: marimo owns each cell's signature and rewrites it on save
   "ANN",
 ]
+
+per-file-ignores = { "tests/**" = ["S101"], "scripts/**" = ["S101"], "examples/notebooks/**" = ["I002", "ANN"] }
+
 ignore = [
-    "UP035", # deprecated-typing-annotations: typing.Annotated is deprecated
-    "UP036", # deprecated-typing-annotations: typing.Annotated is deprecated
+  "UP035", # deprecated-typing-annotations: typing.Annotated is deprecated
+  "UP036", # deprecated-typing-annotations: typing.Annotated is deprecated
   "UP040", # deprecated-typing-any: typing.Any is deprecated
   "UP046", # deprecated-typing-alias: typing.List, typing.Dict, etc. are deprecated
   "UP047", # deprecated-typing: typing.List, typing.Dict, etc. are deprecated
   "E402", # Module level import not at top of file
   "SIM102", # collapsible-if: nested ifs often read clearer
   "SIM110", # reimplemented-builtin: explicit loops often read clearer
-  "C419", # all() takes a list comprehension like every other consumer; only
-  # any() takes a generator (tests/test_source_conventions.py checks both)
+  "C419", # all() takes a list comprehension like every other consumer; only any() takes a generator (tests/test_source_conventions.py checks both)
+  "I001", # isort: import statements are in the wrong order (tests/test_source_conventions.py checks both)
 ]
-
-per-file-ignores = { "tests/**" = ["S101"], "scripts/**" = ["S101"], "examples/notebooks/**" = ["I002", "ANN"] }
-
 
 [tool.ruff.lint.isort]
 # Every module defers annotations, so none is ever quoted (UP037 then

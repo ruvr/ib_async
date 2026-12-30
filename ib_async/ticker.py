@@ -951,9 +951,9 @@ class ValueBars(_Bars):
         self,
         dollar_value: Decimal | float,
         multiplier: int = 0,
-        source=None,
+        source: Event | None = None,
         maxBars: int | None = None,
-    ):
+    ) -> None:
         positive = _positiveVolume(dollar_value)
         if positive is None:
             raise ValueError(
@@ -974,8 +974,11 @@ class RangeBars(_Bars):
     _basis_point_range: Decimal = Decimal(0)
 
     def __init__(
-        self, bp_range: Decimal | float, source=None, maxBars: int | None = None
-    ):
+        self,
+        bp_range: Decimal | float,
+        source: Event | None = None,
+        maxBars: int | None = None,
+    ) -> None:
         positive = _positiveVolume(bp_range)
         if positive is None:
             raise ValueError(f"a range bar has a positive range, not {bp_range!r}")
