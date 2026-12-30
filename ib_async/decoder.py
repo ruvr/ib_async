@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     from ._pb.VerifyMessageApi_pb2 import VerifyMessageApi as VerifyMessageApiProto
     from ._pb.WshEventData_pb2 import WshEventData as WshEventDataProto
     from ._pb.WshMetaData_pb2 import WshMetaData as WshMetaDataProto
+    from .ids import ReqId
 
 from . import _proto as _converters
 from ._proto.safe import clear_unset_fields
@@ -273,7 +274,7 @@ def _initProtoMsgClasses() -> None:
 class Decoder(Generic[EmptyT]):
     """Decode IB messages and invoke corresponding wrapper methods."""
 
-    def __init__(self, wrapper: Wrapper[EmptyT], tally: Tally | None = None):
+    def __init__(self, wrapper: Wrapper[EmptyT], tally: Tally | None = None) -> None:
         self.wrapper = wrapper
         # Counts messages it cannot handle (ib_async.runtime).
         self.tally = Tally() if tally is None else tally
@@ -405,7 +406,7 @@ class Decoder(Generic[EmptyT]):
                 type(exc).__name__,
                 len(payload),
             )
-            reqId: int | None = None
+            reqId: ReqId | None = None
             if proto is not None:
                 # Most decoded protos expose ``reqId`` but it's conditional
                 # by message type — Open/Cancel families lack it entirely.
@@ -789,8 +790,8 @@ class Decoder(Generic[EmptyT]):
 
     def _protoHistoricalData(self, proto: HistoricalDataProto) -> None:
         a = _converters.historical.createHistoricalDataBars(proto)
-        for bar in a.bars:
-            self.wrapper.historicalData(a.reqId, bar)
+        for wire in a.bars:
+            self.wrapper.historicalData(a.reqId, wire.date, wire.bar)
 
     def _protoHistoricalDataEnd(self, proto: HistoricalDataEndProto) -> None:
         a = _converters.historical.createHistoricalDataEndArgs(proto)
@@ -798,7 +799,7 @@ class Decoder(Generic[EmptyT]):
 
     def _protoHistoricalDataUpdate(self, proto: HistoricalDataUpdateProto) -> None:
         a = _converters.historical.createHistoricalDataUpdateArgs(proto)
-        self.wrapper.historicalDataUpdate(a.reqId, a.bar)
+        self.wrapper.historicalDataUpdate(a.reqId, a.bar.date, a.bar.bar)
 
     def _protoRealtimeBar(self, proto: RealTimeBarTickProto) -> None:
         a = _converters.historical.createRealtimeBarArgs(

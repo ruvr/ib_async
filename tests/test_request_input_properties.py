@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 from hypothesis import given
@@ -33,16 +33,21 @@ from tests._strategies import orders, userContracts
 Answer = (
     ibi.BarDataList
     | datetime
+    | date
     | list[ibi.HistogramData]
     | list[ibi.HistoricalTick]
+    | list[ibi.HistoricalTickBidAsk]
+    | list[ibi.HistoricalTickLast]
     | list[ibi.ContractDetails]
-    | list[ibi.Contract | list[ibi.Contract | None] | None]
+    | list[ibi.Contract | None]
     | list[ibi.ContractDetails | None]
     | ibi.OptionComputation
     | ibi.HistoricalSchedule
     | ibi.OrderState
     | list[ibi.ContractDescription]
     | list[ibi.DepthMktDataDescription]
+    | list[ibi.SmartComponent]
+    | list[ibi.Ticker]
     | str
     | int
     | list[ibi.Position]
@@ -58,7 +63,7 @@ Answer = (
     | None
 )
 # The types a request method returns when called. It returns a live
-# object, a flag, or an awaitable for the answer.
+# object, a flag, the FA XML, or an awaitable for the answer.
 Started = (
     ibi.Ticker
     | ibi.Trade
@@ -67,6 +72,7 @@ Started = (
     | ibi.PnL
     | ibi.PnLSingle
     | bool
+    | str
     | None
     | Awaitable[Answer]
 )
@@ -126,6 +132,7 @@ FIXED_REQUESTS: dict[str, Callable[[ibi.IB], Started]] = {
     "reqAutoOpenOrders": lambda ib: ib.reqAutoOpenOrders(True),
     "reqGlobalCancel": lambda ib: ib.reqGlobalCancel(),
     "reqCurrentTime": lambda ib: ib.reqCurrentTimeAsync(),
+    "reqIds": lambda ib: ib.reqIdsAsync(),
     "reqCurrentTimeInMillis": lambda ib: ib.reqCurrentTimeInMillisAsync(),
     "reqMarketDataType": lambda ib: ib.reqMarketDataType(3),
     "reqMarketRule": lambda ib: ib.reqMarketRuleAsync(26),

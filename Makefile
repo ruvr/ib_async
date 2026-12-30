@@ -9,7 +9,7 @@
 # bindings bundled into the package without needing ``protoc`` or
 # ``grpcio-tools``.
 
-.PHONY: help sync protos ordertypes datarequests twsapi-status twsapi-bump twsapi-unpack build release-check release publish-dry-run publish publish-test ruff typecheck prettier lint test test-report test-deep test-matrix test-repeat examples-check format clean
+.PHONY: help sync protos ordertypes datarequests enums twsapi-status twsapi-bump twsapi-unpack build release-check release publish-dry-run publish publish-test ruff typecheck prettier lint test test-report test-deep test-matrix test-repeat examples-check format clean
 
 PYTHON ?= uv run python
 PB_DIR := ib_async/_pb
@@ -47,6 +47,7 @@ help:
 	@echo "  protos   - fetch+extract TWS API archive (if needed), regenerate $(PB_DIR)/"
 	@echo "  ordertypes - regenerate the order type constructors and docs from the catalog"
 	@echo "  datarequests - regenerate the data request value types from the catalog"
+	@echo "  enums - regenerate the value-set enums from the catalog"
 	@echo "  twsapi-status - pinned TWS API vs what IBKR still serves"
 	@echo "  twsapi-bump V=<version> [FROM=<zip or installer>] - re-pin TWS API (fetch, verify, prime cache)"
 	@echo "  twsapi-unpack FROM=<zip or installer> DEST=<dir> - write the whole TWS API to DEST"
@@ -92,6 +93,10 @@ ordertypes:
 # The data request value types, from ib_async/datarequests/catalog.py.
 datarequests:
 	$(PYTHON) scripts/generate_datarequests.py
+
+# The value-set enums, from ib_async/enums/catalog.py.
+enums:
+	$(PYTHON) scripts/generate_enums.py
 
 # IBKR prunes old TWS API archives without notice. ``twsapi-status``
 # reports whether the pinned one is still downloadable alongside the
@@ -153,11 +158,13 @@ ruff:
 	uv run ruff format --check .
 	$(PYTHON) scripts/generate_ordertypes.py --check
 	$(PYTHON) scripts/generate_datarequests.py --check
+	$(PYTHON) scripts/generate_enums.py --check
 	$(PYTHON) scripts/check_wire_fields.py --check
 
-# tests/typecheck_*.py are static pins: mypy checks them, pytest never runs them.
+# The library and the tests; tests/typecheck_*.py are static pins that mypy
+# checks and pytest never runs.
 typecheck:
-	uv run mypy --pretty ib_async/ tests/typecheck_empty_values.py
+	uv run mypy --pretty --explicit-package-bases ib_async/ tests/
 
 prettier:
 	$(PRETTIER_FILES) | xargs -0 $(PRETTIER) --check
@@ -197,7 +204,7 @@ EXAMPLES := uv run --group examples
 examples-check:
 	uv run ruff check examples/
 	uv run ruff format --check examples/
-	$(EXAMPLES) mypy --pretty examples/programs/
+	$(EXAMPLES) mypy --pretty examples/programs/ examples/gui/
 	$(EXAMPLES) marimo check --strict examples/notebooks/
 	$(PYTHON) scripts/check_marimo.py examples/notebooks/*.py
 	for program in examples/programs/*.py; do \

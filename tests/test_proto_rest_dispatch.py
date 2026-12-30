@@ -6,12 +6,14 @@ symbolSamples / smartComponents / marketRule / familyCodes / receiveFA
 / replaceFAEnd on the receive side, plus the per-msgId gating for the
 matching send methods.
 
-The new public method ``IB.reqCurrentTimeInMillisAsync`` is exercised
-end-to-end: open the singleton waiter, fire the proto receive handler,
-verify the future settles with the millisecond timestamp.
+``IB.reqIdsAsync`` is exercised end-to-end: it sends one REQ_IDS frame,
+and the proto nextValidId answer raises the client's id sequence, from
+which the order id it returns is reserved.
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import ib_async as ibi
 from ib_async._pb import (
@@ -76,7 +78,7 @@ from ib_async._requests import CompositeKey, ReqIdKey, SingletonKey
 from tests._helpers import _captureSend, _decodeProtoFrame, _ibAtVersion
 
 
-def test_ids_and_verify_requests_go_out_as_protobuf():
+def test_ids_and_verify_requests_go_out_as_protobuf() -> None:
     """reqIds, verifyRequest and verifyMessage had only a binary form."""
     ib = _ibAtVersion(226)
     sent = _captureSend(ib)
@@ -102,26 +104,82 @@ def test_ids_and_verify_requests_go_out_as_protobuf():
 # ===========================================================================
 
 
-def test_next_valid_id_proto_does_not_raise():
-    """``Wrapper.nextValidId`` is a stub on this client (the framework
-    snoops on the binary equivalent during connect). Smoke-test only."""
+def test_an_unasked_next_valid_id_raises_the_request_ids_and_settles_nothing() -> None:
+    """TWS sends nextValidId unasked at connect. No request is open, so
+    it only raises the client's request id sequence."""
     ib = ibi.IB()
     proto = NextValidId_pb2.NextValidId(orderId=42)
     ib.client.decoder.processProtoBuf(9, proto.SerializeToString())
+    assert ib.client._reqIdSeq == 42
+    assert len(ib.wrapper.requests) == 0
 
 
-def test_current_time_proto_settles_singleton():
+def _readyAt(nextId: int) -> tuple[ibi.IB[None], list[bytes]]:
+    """A connected, API-ready IB whose id sequence is at ``nextId``, and
+    the frames it sends."""
+    ib = _ibAtVersion(226)
+    ib.client._apiReady = True
+    ib.client._reqIdSeq = nextId
+    return ib, _captureSend(ib)
+
+
+def _answerNextValidId(ib: ibi.IB[None], orderId: int) -> None:
+    proto = NextValidId_pb2.NextValidId(orderId=orderId)
+    ib.client.decoder.processProtoBuf(9, proto.SerializeToString())
+
+
+async def test_req_ids_sends_one_request_and_reserves_tws_next_id() -> None:
+    ib, sent = _readyAt(1)
+    task = asyncio.ensure_future(ib.reqIdsAsync())
+    await asyncio.sleep(0)
+
+    [(msgId, _body)] = [_decodeProtoFrame(frame) for frame in sent]
+    assert msgId == REQ_IDS
+    assert not task.done()
+
+    _answerNextValidId(ib, 5001)
+    assert await task == 5001
+    # The id is reserved: the next order or request gets the one after.
+    assert ib.client.getReqId() == 5002
+    assert len(ib.wrapper.requests) == 0
+
+
+async def test_req_ids_never_answers_an_id_the_session_has_used() -> None:
+    """Requests take ids from the sequence orders use, so the sequence is
+    often past TWS's next valid order id; the answer comes from the
+    sequence, not below it."""
+    ib, _sent = _readyAt(6000)
+    task = asyncio.ensure_future(ib.reqIdsAsync())
+    await asyncio.sleep(0)
+    _answerNextValidId(ib, 5001)
+    assert await task == 6000
+    assert ib.client.getReqId() == 6001
+
+
+async def test_concurrent_req_ids_share_one_request_and_get_their_own_ids() -> None:
+    ib, sent = _readyAt(1)
+    first = asyncio.ensure_future(ib.reqIdsAsync())
+    second = asyncio.ensure_future(ib.reqIdsAsync())
+    await asyncio.sleep(0)
+    assert len(sent) == 1
+    _answerNextValidId(ib, 700)
+    assert sorted(await asyncio.gather(first, second)) == [700, 701]
+
+
+def test_current_time_proto_settles_singleton() -> None:
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(SingletonKey("currentTime"), container=[])
+    req = ib.wrapper.requests.currentTime.open(SingletonKey("currentTime"))
     proto = CurrentTime_pb2.CurrentTime(currentTime=1700000000)
     ib.client.decoder.processProtoBuf(49, proto.SerializeToString())
     assert req.future.done()
 
 
-def test_current_time_in_millis_proto_settles_singleton_with_millis():
+def test_current_time_in_millis_proto_settles_singleton_with_millis() -> None:
     """v3.0 NEW capability — settles the millis-precision singleton."""
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(SingletonKey("currentTimeInMillis"), container=[])
+    req = ib.wrapper.requests.currentTimeInMillis.open(
+        SingletonKey("currentTimeInMillis")
+    )
     proto = CurrentTimeInMillis_pb2.CurrentTimeInMillis(
         currentTimeInMillis=1700000000123
     )
@@ -130,20 +188,20 @@ def test_current_time_in_millis_proto_settles_singleton_with_millis():
     assert req.future.result() == 1700000000123
 
 
-def test_user_info_proto_settles_reqId():
+def test_user_info_proto_settles_reqId() -> None:
     """``Wrapper.userInfo`` settles the reqId without surfacing the
     ``whiteBrandingId`` payload. The
     waiter sees the future done but no value bound."""
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(ReqIdKey(7), container=[])
+    req = ib.wrapper.requests.userInfo.open(ReqIdKey(7))
     proto = UserInfo_pb2.UserInfo(reqId=7, whiteBrandingId="ibapi")
     ib.client.decoder.processProtoBuf(107, proto.SerializeToString())
     assert req.future.done()
 
 
-def test_sec_def_opt_parameter_proto_appends_to_reqId_list():
+def test_sec_def_opt_parameter_proto_appends_to_reqId_list() -> None:
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(ReqIdKey(7), container=[])
+    req = ib.wrapper.requests.secDefOptParams.open(ReqIdKey(7), container=[])
     proto = SecDefOptParameter_pb2.SecDefOptParameter(
         reqId=7,
         exchange="SMART",
@@ -164,7 +222,7 @@ def test_sec_def_opt_parameter_proto_appends_to_reqId_list():
     assert chain.expirations == ["20260119", "20260216"]
 
 
-def test_soft_dollar_tiers_proto_does_not_raise():
+def test_soft_dollar_tiers_proto_does_not_raise() -> None:
     """``Wrapper.softDollarTiers`` is currently a no-op stub on this
     client (no consumer wired); smoke-test only."""
     ib = ibi.IB()
@@ -174,9 +232,9 @@ def test_soft_dollar_tiers_proto_does_not_raise():
     ib.client.decoder.processProtoBuf(77, proto.SerializeToString())
 
 
-def test_symbol_samples_proto_settles_reqId():
+def test_symbol_samples_proto_settles_reqId() -> None:
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(ReqIdKey(7), container=[])
+    req = ib.wrapper.requests.matchingSymbols.open(ReqIdKey(7))
     proto = SymbolSamples_pb2.SymbolSamples(reqId=7)
     cd = proto.contractDescriptions.add()
     cd.contract.symbol = "AAPL"
@@ -186,12 +244,13 @@ def test_symbol_samples_proto_settles_reqId():
     assert req.future.done()
     descs = req.future.result()
     assert len(descs) == 1
+    assert descs[0].contract is not None
     assert descs[0].contract.symbol == "AAPL"
 
 
-def test_smart_components_proto_settles_reqId():
+def test_smart_components_proto_settles_reqId() -> None:
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(ReqIdKey(7), container=[])
+    req = ib.wrapper.requests.smartComponents.open(ReqIdKey(7))
     proto = SmartComponents_pb2.SmartComponents(reqId=7)
     c = proto.smartComponents.add()
     c.bitNumber, c.exchange, c.exchangeLetter = 1, "ARCA", "P"
@@ -199,9 +258,9 @@ def test_smart_components_proto_settles_reqId():
     assert req.future.done()
 
 
-def test_market_rule_proto_settles_composite_key():
+def test_market_rule_proto_settles_composite_key() -> None:
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(CompositeKey("marketRule", (5,)), container=[])
+    req = ib.wrapper.requests.marketRule.open(CompositeKey("marketRule", (5,)))
     proto = MarketRule_pb2.MarketRule(marketRuleId=5)
     pi = proto.priceIncrements.add()
     pi.lowEdge, pi.increment = 0.0, 0.01
@@ -210,7 +269,7 @@ def test_market_rule_proto_settles_composite_key():
     assert req.future.result()[0].increment == 0.01
 
 
-def test_family_codes_proto_does_not_raise():
+def test_family_codes_proto_does_not_raise() -> None:
     """``Wrapper.familyCodes`` is currently a no-op stub on this
     client; smoke-test only."""
     ib = ibi.IB()
@@ -220,16 +279,16 @@ def test_family_codes_proto_does_not_raise():
     ib.client.decoder.processProtoBuf(78, proto.SerializeToString())
 
 
-def test_receive_fa_proto_settles_singleton():
+def test_receive_fa_proto_settles_singleton() -> None:
     ib = ibi.IB()
-    req = ib.wrapper.requests.open(CompositeKey("requestFA", (2,)), container=[])
+    req = ib.wrapper.requests.requestFA.open(CompositeKey("requestFA", (2,)))
     proto = ReceiveFA_pb2.ReceiveFA(faDataType=2, xml="<fa/>")
     ib.client.decoder.processProtoBuf(16, proto.SerializeToString())
     assert req.future.done()
     assert req.future.result() == "<fa/>"
 
 
-def test_replace_fa_end_proto_does_not_raise():
+def test_replace_fa_end_proto_does_not_raise() -> None:
     """No client-side waiter for replace-FA-end; smoke-test only."""
     ib = ibi.IB()
     proto = ReplaceFAEnd_pb2.ReplaceFAEnd(reqId=7, text="ok")
@@ -241,7 +300,7 @@ def test_replace_fa_end_proto_does_not_raise():
 # ===========================================================================
 
 
-def test_req_current_time_uses_protobuf_at_gate():
+def test_req_current_time_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(213)
     sent = _captureSend(ib)
     ib.client.reqCurrentTime()
@@ -252,7 +311,7 @@ def test_req_current_time_uses_protobuf_at_gate():
     assert body == b""
 
 
-def test_req_current_time_in_millis_always_protobuf():
+def test_req_current_time_in_millis_always_protobuf() -> None:
     """v3.0 NEW capability — protobuf-only, no binary fallback."""
     ib = _ibAtVersion(213)
     sent = _captureSend(ib)
@@ -263,7 +322,7 @@ def test_req_current_time_in_millis_always_protobuf():
     proto.ParseFromString(body)
 
 
-def test_req_user_info_uses_protobuf_at_gate():
+def test_req_user_info_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqUserInfo(7)
@@ -274,7 +333,7 @@ def test_req_user_info_uses_protobuf_at_gate():
     assert proto.reqId == 7
 
 
-def test_set_server_log_level_uses_protobuf_at_gate():
+def test_set_server_log_level_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(213)
     sent = _captureSend(ib)
     ib.client.setServerLogLevel(3)
@@ -285,7 +344,7 @@ def test_set_server_log_level_uses_protobuf_at_gate():
     assert proto.logLevel == 3
 
 
-def test_start_api_uses_protobuf_at_gate():
+def test_start_api_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(213)
     sent = _captureSend(ib)
     ib.client.clientId = 7
@@ -298,7 +357,7 @@ def test_start_api_uses_protobuf_at_gate():
     assert proto.clientId == 7
 
 
-def test_request_fa_uses_protobuf_at_gate():
+def test_request_fa_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     # faData=1 (Groups). faData=2 (Profiles) is desupported at server >=177
@@ -311,7 +370,7 @@ def test_request_fa_uses_protobuf_at_gate():
     assert proto.faDataType == 1
 
 
-def test_replace_fa_uses_protobuf_at_gate():
+def test_replace_fa_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     ib.client.replaceFA(7, 1, "<xml/>")
@@ -324,7 +383,7 @@ def test_replace_fa_uses_protobuf_at_gate():
     assert proto.xml == "<xml/>"
 
 
-def test_exercise_options_uses_protobuf_at_gate():
+def test_exercise_options_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     contract = ibi.Stock("AAPL", "SMART", "USD")
@@ -339,7 +398,7 @@ def test_exercise_options_uses_protobuf_at_gate():
     assert proto.account == "DU1"
 
 
-def test_calculate_implied_volatility_uses_protobuf_at_gate():
+def test_calculate_implied_volatility_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     contract = ibi.Stock("AAPL", "SMART", "USD")
@@ -353,7 +412,7 @@ def test_calculate_implied_volatility_uses_protobuf_at_gate():
     assert proto.underPrice == 150.0
 
 
-def test_calculate_option_price_uses_protobuf_at_gate():
+def test_calculate_option_price_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     contract = ibi.Stock("AAPL", "SMART", "USD")
@@ -366,7 +425,7 @@ def test_calculate_option_price_uses_protobuf_at_gate():
     assert proto.volatility == 0.25
 
 
-def test_cancel_calculate_implied_vol_uses_protobuf_at_gate():
+def test_cancel_calculate_implied_vol_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     ib.client.cancelCalculateImpliedVolatility(7)
@@ -377,7 +436,7 @@ def test_cancel_calculate_implied_vol_uses_protobuf_at_gate():
     assert proto.reqId == 7
 
 
-def test_cancel_calculate_option_price_uses_protobuf_at_gate():
+def test_cancel_calculate_option_price_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(211)
     sent = _captureSend(ib)
     ib.client.cancelCalculateOptionPrice(7)
@@ -388,7 +447,7 @@ def test_cancel_calculate_option_price_uses_protobuf_at_gate():
     assert proto.reqId == 7
 
 
-def test_req_sec_def_opt_params_uses_protobuf_at_gate():
+def test_req_sec_def_opt_params_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqSecDefOptParams(7, "AAPL", "", "STK", 12345)
@@ -402,7 +461,7 @@ def test_req_sec_def_opt_params_uses_protobuf_at_gate():
     assert proto.underlyingConId == 12345
 
 
-def test_req_soft_dollar_tiers_uses_protobuf_at_gate():
+def test_req_soft_dollar_tiers_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqSoftDollarTiers(7)
@@ -413,7 +472,7 @@ def test_req_soft_dollar_tiers_uses_protobuf_at_gate():
     assert proto.reqId == 7
 
 
-def test_req_family_codes_uses_protobuf_at_gate():
+def test_req_family_codes_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqFamilyCodes()
@@ -422,7 +481,7 @@ def test_req_family_codes_uses_protobuf_at_gate():
     assert body == b""
 
 
-def test_req_matching_symbols_uses_protobuf_at_gate():
+def test_req_matching_symbols_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqMatchingSymbols(7, "AAPL")
@@ -434,7 +493,7 @@ def test_req_matching_symbols_uses_protobuf_at_gate():
     assert proto.pattern == "AAPL"
 
 
-def test_req_smart_components_uses_protobuf_at_gate():
+def test_req_smart_components_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqSmartComponents(7, "ARCA")
@@ -446,7 +505,7 @@ def test_req_smart_components_uses_protobuf_at_gate():
     assert proto.bboExchange == "ARCA"
 
 
-def test_req_market_rule_uses_protobuf_at_gate():
+def test_req_market_rule_uses_protobuf_at_gate() -> None:
     ib = _ibAtVersion(212)
     sent = _captureSend(ib)
     ib.client.reqMarketRule(5)

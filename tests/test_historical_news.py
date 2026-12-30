@@ -11,10 +11,10 @@ from ib_async._requests import ReqIdKey
 from tests._clock import installClock
 
 
-def test_historical_news_request_accumulates_list_results():
+def test_historical_news_request_accumulates_list_results() -> None:
     ib = ibi.IB()
     req_id = 7
-    req = ib.wrapper.requests.open(ReqIdKey(req_id))
+    req = ib.wrapper.requests.historicalNews.open(ReqIdKey(req_id))
     future = req.future
 
     ib.wrapper.historicalNews(
@@ -42,7 +42,7 @@ def test_historical_news_request_accumulates_list_results():
 
 async def test_historical_news_timeout_is_the_callers(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """The wait is a parameter (it was fixed at 4 seconds, short for 300
     headlines): with no answer, the request gives up after ``timeout``."""
 

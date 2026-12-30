@@ -21,13 +21,15 @@ Usage::
 from __future__ import annotations
 
 import dataclasses
+import re
 import sys
 import textwrap
 from collections.abc import Callable
 
 import generating
 
-from ib_async.order import Order
+from ib_async import ids
+from ib_async.order import Order, OrderValue
 from ib_async.ordertypes.catalog import (
     ALGOS,
     CATALOG,
@@ -53,14 +55,24 @@ FIELD_TYPES = {f.name: str(f.type) for f in dataclasses.fields(Order)}
 QUANTITY = "Decimal | float | str"
 
 
-KIND_TYPES = {Kind.BOOL: "bool", Kind.INT: "int", Kind.FLOAT: "float", Kind.STR: "str"}
+KIND_TYPES = {
+    Kind.BOOL: "bool",
+    Kind.INT: "WholeNumber",
+    Kind.FLOAT: "RealNumber",
+    Kind.STR: "str",
+}
+# What a constructor takes for an Order field of each type, as checkedValue
+# accepts it: a quantity for a Decimal field, a whole number for an int
+# field, a real number for a float field.
+FIELD_INPUTS = {"Decimal": QUANTITY, "int": "WholeNumber", "float": "RealNumber"}
 
 
 def paramType(param: Param) -> str:
     """A parameter's annotation: for a tag value, from its kind (its allowed
     values as a Literal); otherwise from the type of the Order field it
-    sets, Decimal fields also taking floats and strings (the Order coerces
-    them)."""
+    sets. Each takes what checkedValue accepts for its kind: a quantity
+    for a Decimal field, a whole number for an int field, a real number
+    for a float field."""
     if param.kind is Kind.LEG_PRICES:
         base = f"Sequence[{QUANTITY}]"
     elif param.tag:
@@ -71,8 +83,7 @@ def paramType(param: Param) -> str:
         )
     else:
         base = FIELD_TYPES[param.field].removesuffix(" | None")
-        if base == "Decimal":
-            base = QUANTITY
+        base = FIELD_INPUTS.get(base, base)
     return base if param.required else f"{base} | None = None"
 
 
@@ -90,7 +101,7 @@ def parameters(params: tuple[Param, ...], extra: tuple[str, ...] = ()) -> list[s
 
 
 def signature(spec: OrderTypeSpec) -> str:
-    lines = ["    action: str,", f"    totalQuantity: {QUANTITY},"]
+    lines = ["    action: Action | str,", f"    totalQuantity: {QUANTITY},"]
     lines += parameters(
         spec.params,
         (
@@ -99,7 +110,7 @@ def signature(spec: OrderTypeSpec) -> str:
             "adjust: Adjustment | None = None",
         ),
     )
-    lines.append("    **kwargs: Any,")
+    lines.append("    **kwargs: OrderValue,")
     return "\n".join(lines)
 
 
@@ -200,10 +211,11 @@ def {spec.className}(
 {signature(spec)}
 ) -> Order:
     {docstring(spec)}
-    return Order(
-        **build(
+    return setFields(
+        Order(),
+        build(
             SPECS["{spec.className}"], action, totalQuantity, {{{values}}}, kwargs, algo, routing, adjust
-        )
+        ),
     )
 '''
 
@@ -215,7 +227,7 @@ def algoName(spec: AlgoSpec) -> str:
     return f"{spec.title} (``{spec.strategy}``)"
 
 
-def condition(field: str, allowed: tuple[object, ...], mark: Mark) -> str:
+def condition(field: str, allowed: tuple[OrderValue, ...], mark: Mark) -> str:
     if len(allowed) == 1:
         return mark(f"{field}={allowed[0]!r}")
     return f"{mark(field)} one of " + ", ".join([mark(repr(v)) for v in allowed])
@@ -268,6 +280,19 @@ def ComboRouting(
 """
 
 
+def idImport() -> str:
+    """The import of the id aliases (``ib_async.ids``) that the generated
+    parameters' types name, such as ConId for a referenceContractId."""
+    params = [
+        *[p for s in CATALOG for p in s.params],
+        *[p for a in ALGOS for p in a.params],
+        *COMBO_ROUTING,
+    ]
+    named = {word for p in params for word in re.findall(r"\w+", paramType(p))}
+    used = [name for name in ids.__all__ if name in named]
+    return f"from ..ids import {', '.join(used)}\n" if used else ""
+
+
 def module() -> str:
     names = sorted(
         [s.className for s in CATALOG] + [a.className for a in ALGOS] + ["ComboRouting"]
@@ -286,14 +311,27 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Literal
 
-from ..order import Order
+'''
+        + "from ..enums.generated import Action\n"
+        + idImport()
+        + """from ..order import Order, OrderValue
 from .catalog import ALGO_SPECS, COMBO_ROUTING, SPECS
-from .spec import Adjustment, Algo, Routing, build, buildAlgo, buildRouting
+from .spec import (
+    Adjustment,
+    Algo,
+    RealNumber,
+    Routing,
+    WholeNumber,
+    build,
+    buildAlgo,
+    buildRouting,
+    setFields,
+)
 
 __all__ = [
-'''
+"""
         + "".join([f'    "{name}",\n' for name in names])
         + "]\n"
     )

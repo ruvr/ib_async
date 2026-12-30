@@ -4,26 +4,33 @@
 
 ## Versions and branches
 
-In December 2026, IBKR will require TWS / IB Gateway 10.51 or later for
-API connections. ib_async 3.x, on the `main` branch, is the version built
-for that, and the only supported version. ib_async 2.2.0, on the
+From December 15, 2026, IBKR requires TWS / IB Gateway 10.50.1 or later
+(its login notice to users), and those builds speak IBKR's protobuf API,
+server version 226 and later. ib_async 3.x, on the `main` branch, is the
+version built for that, and the only supported version. ib_async 2.2.0, on the
 `legacy-2.x` branch, is the last 2.x release; that branch gets no further
 changes. All performance, feature and usability work goes into 3.x.
 
-|                     | 2.2.0 (`legacy-2.x`, tag `v2.2.0`) | 3.x (`main`)                                               |
-| ------------------- | ---------------------------------- | ---------------------------------------------------------- |
-| Released            | 2026-12-02                         | 3.0.0 on 2026-12-02, 3.1.0 on 2026-12-07                   |
-| Wire protocol       | IBKR's text protocol               | IBKR's protobuf protocol                                   |
-| API server version  | Up to 178                          | 226 to 228 (TWS / IB Gateway 10.51 or later; 228 is 10.53) |
-| Python              | 3.11+                              | 3.11 to 3.15, PyPy 3.11 and 3.12                           |
-| After December 2026 | Legacy, unsupported                | Supported                                                  |
+|                     | 2.2.0 (`legacy-2.x`, tag `v2.2.0`) | 3.x (`main`)                             |
+| ------------------- | ---------------------------------- | ---------------------------------------- |
+| Released            | 2026-12-02                         | 3.0.0 on 2026-12-02, 3.1.0 on 2026-12-07 |
+| Wire protocol       | IBKR's text protocol               | IBKR's protobuf protocol                 |
+| API server version  | Up to 178                          | 226 to 228                               |
+| Python              | 3.11+                              | 3.11 to 3.15, PyPy 3.11 and 3.12         |
+| After December 2026 | Legacy, unsupported                | Supported                                |
 
 Three version numbers are involved, and they are often confused:
 
-- **Your TWS / IB Gateway version**, such as 10.51. IBKR sets the minimum.
+- **Your TWS / IB Gateway version**, such as 10.50.1 or 10.51.1, shown in
+  Help > About. IBKR sets the minimum, and the stable and latest
+  channels both qualify.
 - **The API server version**, such as 178, 226 or 228. The client and the
   gateway agree on it when they connect: the highest version both
-  support. ib_async logs it on connect.
+  support. ib_async logs it on connect, and needs 226 or later. It is
+  not the same number as the TWS version: TWS 10.50.1 already speaks
+  server version 228. IBKR's API releases are numbered apart from the
+  TWS builds: TWS API 10.51 speaks up to 226, and TWS API 10.53 speaks
+  up to 228.
 - **The ib_async version**, such as 2.2.0 or 3.1.0. It decides the
   highest API server version the client can use.
 
@@ -65,7 +72,7 @@ again after pulling a change that updates the TWS API version pinned in
 
 - **Simple and Intuitive**: Write straightforward Python code without dealing with callback complexity
 - **Automatic Synchronization**: The [IB component](https://ib-api-reloaded.github.io/ib_async/api.html#module-ib_async.ib) stays in sync with TWS/Gateway automatically
-- **Async-Ready**: Built on [asyncio](https://docs.python.org/3/library/asyncio.html) and [eventkit](https://github.com/erdewit/eventkit) for high-performance applications
+- **Async-Ready**: Built on [asyncio](https://docs.python.org/3/library/asyncio.html) and [aeventkit](https://github.com/ib-api-reloaded/eventkit) for high-performance applications
 - **Notebook-Friendly**: Explore live data interactively in [marimo](https://marimo.io) or Jupyter notebooks
 - **Production-Ready**: Robust error handling, reconnection logic, and comprehensive logging
 
@@ -163,10 +170,13 @@ versions IBKR currently publishes, and `make twsapi-bump V=<version>`
 re-pins after checking the new archive carries the `.proto` schemas
 the build needs. From 10.53 IBKR publishes only installers, so pass
 the Linux installer's URL:
-`make twsapi-bump V=1053.01 FROM=https://download2.interactivebrokers.com/installers/tws-api/latest/tws-api-latest-linux-x64.sh`.
-The installer is read, never run. To keep building a pruned pin, point
-`IB_TWSAPI_ARCHIVE` at a copy of its archive; the pinned SHA256 still
-applies.
+`make twsapi-bump V=1054.01 FROM=https://download2.interactivebrokers.com/installers/tws-api/latest/tws-api-latest-linux-x64.sh`.
+The installer is read, never run. That URL has no version in it: IBKR
+replaces the file with each release. The pinned SHA256 covers the
+`.proto` schemas, so a release that keeps them still builds, and one that
+changes them is refused until it is reviewed and pinned. To keep building
+a pin IBKR no longer serves, point `IB_TWSAPI_ARCHIVE` at a copy of its
+archive; the SHA256 still applies.
 
 `make twsapi-unpack FROM=<zip or installer> DEST=<dir>` writes the whole
 TWS API archive to a directory.
@@ -199,15 +209,18 @@ make build
 
 ## Upload Package (if maintaining)
 
-`make publish` runs the full release pipeline (protos, lint, parity
-audit, tests, build, clean-venv smoke install) and only then uploads:
+`make publish` runs the full release pipeline (protos, lint, tests,
+build, clean-environment smoke install), waits for CI on the commit, and
+only then uploads and pushes the release tag, which publishes the
+documentation. `make publish-dry-run` does everything local and prints the
+remaining steps:
 
 ```
+make publish-dry-run
 make publish
 ```
 
-`uv publish` reads the token from `UV_PUBLISH_TOKEN` (or
-`--token your-api-token`).
+The upload token comes from the macOS Keychain or `UV_PUBLISH_TOKEN`.
 
 ## Setup Interactive Brokers
 
@@ -259,6 +272,21 @@ ib.reqMarketDataType(4)  # Delayed frozen
 # For real-time data (requires subscription)
 ib.reqMarketDataType(1)  # Real-time
 ```
+
+### 5. Known Platform Issues
+
+These are defects reported in specific TWS / IB Gateway builds. They need a
+fix from IBKR; the entry says what to do until then.
+
+- **Account summary cancels are ignored** (IB Gateway 10.50.1j, reported
+  2026-12-17 in
+  [#279](https://github.com/ib-api-reloaded/ib_async/issues/279)). Each
+  account summary subscription counts until the connection closes, so the
+  third is refused with error 322 ("Maximum number of account summary
+  requests exceeded"). Use `ib.accountSummary()`: it subscribes once per
+  connection and needs no cancel. Calling `ib.reqAccountSummary()`
+  repeatedly, or `ib.cancelAccountSummary()` between requests, reaches the
+  limit.
 
 ## Connection Patterns
 

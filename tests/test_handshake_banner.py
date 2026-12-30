@@ -1,11 +1,11 @@
 """The version range ``connectAsync`` actually puts on the wire.
 
 TWS negotiates ``min(server max, client max)`` from the ``v{Min}..{Max}``
-banner, and IBKR has announced TWS API 10.51 (server version 226) as
-the minimum it will accept. The client offers up to 228, TWS API 10.53.
-Other tests rebuild the banner format by
-hand; these capture the bytes the real connect path sends, so a cap
-that drifts from the protocol IBKR publishes shows up here.
+banner. The client accepts server version 226 (TWS API 10.51) and
+later, and offers up to 228 (TWS API 10.53). Other tests rebuild the
+banner format by hand; these capture the bytes the real connect path
+sends, so a cap that drifts from the protocol IBKR publishes shows up
+here.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ class _RecordingConnection:
     def __init__(self) -> None:
         self.sent: list[bytes] = []
 
-    async def connectAsync(self, host, port) -> None:
+    async def connectAsync(self, host: str, port: int) -> None:
         return None
 
     def sendMsg(self, msg: bytes) -> None:
@@ -53,7 +53,7 @@ def _sentBanner() -> bytes:
     return banner
 
 
-def test_banner_asks_for_server_versions_10_51_to_10_53():
+def test_banner_asks_for_server_versions_10_51_to_10_53() -> None:
     body = b"v226..228"
 
     assert _sentBanner() == b"API\0" + struct.pack(">I", len(body)) + body

@@ -34,6 +34,100 @@ Version 3.2.0 (Unreleased)
   resubscriptions under a new reqId (after notice 1101 or a bust
   event), and ``runtimeState().subscriptions.newsBulletins`` shows the
   news bulletin subscription.
+* ``IB.reqIds()`` and ``IB.reqIdsAsync()`` ask TWS for its next valid
+  order id and return an order id reserved for this client: at least
+  TWS's answer, and never given to another order or request of the
+  session, since order ids and request ids share one sequence. Before,
+  an application could send ``Client.reqIds`` but not read its answer,
+  which only raised the sequence. IBKR answers through ``nextValidId``,
+  which has no request id, so the request ends only with an answer, a
+  disconnect or a timeout, as ``reqCurrentTime`` does.
+* ``ib_async.ids``: ``ReqId``, ``OrderId``, ``PermId``, ``ConId``,
+  ``ClientId`` and ``ExecId`` name the ids the API passes around, and
+  signatures and fields use them (``IB.streams() -> dict[ReqId,
+  Stream]``, ``Order.orderId: OrderId``). Each is the plain ``int`` or
+  ``str`` it names, so nothing changes at run time.
+* ``ib_async.enums``: ``Action``, ``TimeInForce``, ``SecType``,
+  ``Right``, ``TickByTickType``, ``MarketDataType``, ``FaDataType``,
+  ``ServerLogLevel``, ``ExerciseAction`` and ``OcaType`` name the values
+  IBKR documents for these parameters and fields. A member is its plain
+  value (``Action.BUY == "BUY"``, ``MarketDataType.DELAYED == 3``) and is
+  sent as it. The parameters that take a set are annotated with its enum
+  or the plain type (``action: Action | str``), so plain values work as
+  before and a type checker catches a misspelled member. The enums are
+  also exported from ``ib_async``; ``MarketDataType`` is the same class as
+  before.
+* ``ib_async.wrapper.ORDER_CHANGE_REFUSAL_CODES`` names the error codes
+  that refuse the latest change to an order TWS has accepted. The order
+  keeps working on the terms it had before that change, so an application
+  that tracks the terms it sent can go back to them when ``errorEvent``
+  reports one of these codes for the order.
+* Every function, method and parameter of ib_async is annotated, without
+  ``Any``, so a type checker sees what each takes and returns. Code that
+  passes a value outside a parameter's type, such as a ``Decimal``
+  strike or a numpy integer conId, runs as before but may now get a
+  type checker error. ``IB.bracketOrder`` and ``FxHedgeOrder`` name
+  their ``algo``, ``routing`` and ``adjust`` keywords, which they passed
+  through before. The order type and algo constructors type their number
+  parameters as what they take: ``WholeNumber`` (an ``int``, or a float
+  or ``Decimal`` with a whole value) and ``RealNumber`` (a float or
+  ``Decimal``). ``Ticker.tickbars`` and ``TickBars`` take a count of any
+  integer type with ``__index__``, such as numpy's.
+  ``reqHeadTimeStamp`` is annotated as returning a datetime, a date or
+  None: it has always returned a date when IBKR answers with a bare
+  date (``yyyymmdd``).
+
+**Changed (breaking)**
+
+* ``Wrapper.historicalData(reqId, date, bar)`` and
+  ``Wrapper.historicalDataUpdate(reqId, date, bar)`` take IBKR's date
+  string beside the bar, which they date, so ``BarData.date`` only ever
+  holds a date or datetime. Bars in the short format (``formatDate=3``)
+  hold the default date until the end of the answer dates them, as they
+  held IBKR's string before. Only a ``Wrapper`` subclass that overrides
+  or calls these methods is affected.
+
+**Fixed**
+
+* Error 103 ("Duplicate order ID") on a modified order no longer marks
+  the order Cancelled. TWS can send it for a modification that arrives
+  before it has processed the order, which then works and fills, so an
+  application that trusted the ``Cancelled`` could place the order twice.
+  The trade now stays open as ``ValidationError``, without a
+  ``cancelledEvent``, until TWS reports its status, whether or not TWS had
+  acknowledged the order before the modification. 103 still ends an order
+  that was sent once and never acknowledged. (:issue:`280`, thanks to
+  @marcokrueger and @Ashwani219)
+* A Dutch warrant or structured product (``secType`` ``IOPT``) that IBKR
+  sent, in a position, portfolio item, order or execution, came back as a
+  ``Warrant`` with ``secType`` ``WAR``, the type of a standard warrant.
+  It now keeps ``IOPT``. ``Contract.create`` keeps every secType it is
+  given; ``Warrant`` is still ``WAR``.
+* An order that reached its GTD or DAY expiry, which the completed-orders
+  replay reports as ``Expired (N)``, is Cancelled. It was classified
+  Inactive with a "non-terminal status" warning on every connect, and an
+  order the session already held as Cancelled was rewritten to Inactive.
+  (:issue:`273`, thanks to @mbouzekri)
+* The README, the upgrade guide, the docstrings and the connect error
+  named TWS / IB Gateway 10.51 as the minimum and 10.53 for the newest
+  features. Those are IBKR's API release numbers, not TWS builds: what
+  ib_async needs is API server version 226, and IBKR's minimum TWS /
+  IB Gateway from December 15, 2026, 10.50.1 on the stable channel,
+  already speaks 228. They now name server versions, and the minimum
+  build as IBKR's notice gives it. Nothing changes at run time.
+  (:issue:`277`, thanks to @KonvexInvestment)
+* ``FlexReport`` returned IBKR's "still generating" and error answers as if
+  they were the report, so ``extract`` found nothing and no error was
+  raised. It now waits until the report is ready, within the 10 requests a
+  minute IBKR allows, and raises ``FlexError`` with IBKR's code and text
+  for an error. A failed ``download`` leaves the report loaded before as it
+  was. (:issue:`284`, thanks to @pedromarotta)
+* ``OrderState.numeric()`` and ``OrderState.formatted()`` round to four
+  decimals by default instead of two, so a fee of 0.0035 is no longer
+  ``0.0``. ``digits`` sets any other number, as before: pass ``digits=2``
+  for the former default. Both now round once, from the decimal value:
+  ``formatted(digits=2)`` showed a fee of 0.175 as ``0.17``.
+  (:issue:`283`, thanks to @yuanshane76-lang)
 
 **Internal**
 
@@ -42,6 +136,22 @@ Version 3.2.0 (Unreleased)
   the same code. ``Wrapper.resubscribe`` resubscribes one, and the
   registry keeps the session's requests that have no reqId (account
   updates, positions, news bulletins, the market data type).
+* ``make lint`` and CI run ruff's annotation rules (``ANN``) on the
+  library, the tests, the scripts, the examples and ``docs/conf.py``: an
+  unannotated parameter or return, or an ``Any``, fails the build. The
+  marimo notebooks are exempt, since marimo owns each cell's signature.
+  ``make typecheck`` runs mypy over the tests as well as the library,
+  and ``make examples-check`` type-checks the GUI examples too.
+* The build pins TWS API 10.54.01. Its message definitions and server
+  version (228) are those of 10.53.01, so nothing changes at run time.
+* The TWS API pin's checksum (``proto_sha256``) covers the ``.proto``
+  files instead of the archive that carries them. IBKR publishes the TWS
+  API at a URL without a version and replaces the file with each release,
+  which broke every build without a cached copy. A release that keeps the
+  definitions now builds, and one that changes them is still refused.
+  ``scripts/twsapi.py status --check``, which CI runs weekly, downloads
+  the file and compares its definitions; before, it only asked whether
+  the URL answered.
 
 3.1
 ---

@@ -27,13 +27,14 @@ from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from typing import TypeVar
+from typing import Generic, TypeVar, overload
 from unittest.mock import MagicMock
 
 import ib_async as ibi
 from ib_async._pb.ApiConfig_pb2 import ApiConfig
 from ib_async._pb.ApiSettingsConfig_pb2 import ApiSettingsConfig
 from ib_async._pb.ConfigResponse_pb2 import ConfigResponse
+from ib_async.objects import EmptyT
 from ib_async.wrapper import Wrapper
 
 EXECUTED = dt.datetime(2026, 10, 14, 15, 30, tzinfo=dt.UTC)
@@ -164,17 +165,33 @@ class Ask:
         return not (self.answered or self.cancelled or self.lost)
 
 
-class SimulatedTws:
-    """An IB instance and a simulated server, both in this process."""
+class SimulatedTws(Generic[EmptyT]):
+    """An IB instance and a simulated server, both in this process. It is
+    generic over the IB's empty-value type, as IB is."""
+
+    @overload
+    def __init__(
+        self: SimulatedTws[None],
+        loop: asyncio.AbstractEventLoop,
+        defaults: None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, defaults: ibi.IBDefaults[EmptyT]
+    ) -> None: ...
 
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
-        defaults: ibi.IBDefaults[TestEmpty] | None = None,
+        defaults: ibi.IBDefaults[EmptyT] | None = None,
     ) -> None:
         self.loop = loop
         # The IB's empty values (see IBDefaults); IBKR's -1 and 0 by default.
-        self.ib = ibi.IB() if defaults is None else ibi.IB(defaults)
+        # IB() makes the same fresh IBDefaults() when given none.
+        self.ib: ibi.IB[EmptyT] = ibi.IB(
+            ibi.IBDefaults() if defaults is None else defaults
+        )
         self.client = MagicMock()
         self.client.isConnected.return_value = True
         self._lastReqId = 999
@@ -211,7 +228,7 @@ class SimulatedTws:
         self.connected = True
 
     @property
-    def wrapper(self) -> Wrapper[None] | Wrapper[TestEmpty]:
+    def wrapper(self) -> Wrapper[EmptyT]:
         """The current wrapper. A disconnect resets its registries."""
         return self.ib.wrapper
 
@@ -337,14 +354,13 @@ class SimulatedTws:
             assert reqId is not None
             for i in range(rows):
                 bar = ibi.BarData(
-                    date=str(1700000000 + 60 * i),
                     open=Decimal(1),
                     high=Decimal(2),
                     low=Decimal(1),
                     close=Decimal(2),
                     volume=Decimal(10),
                 )
-                w.historicalData(reqId, bar)
+                w.historicalData(reqId, str(1700000000 + 60 * i), bar)
             w.historicalDataEnd(reqId, "", "")
         elif ask.kind == "reqPositionsMulti":
             assert reqId is not None
@@ -378,12 +394,14 @@ class SimulatedTws:
             w.completedOrdersEnd()
         elif ask.kind == "reqAccountUpdates":
             account = ask.args[1]
+            assert isinstance(account, str)
             for i in range(rows):
                 w.updateAccountValue(f"Tag{i}", str(i), "USD", account)
             w.accountDownloadEnd(account)
         elif ask.kind == "reqAccountUpdatesMulti":
             assert reqId is not None
             account, modelCode = ask.args[1], ask.args[2]
+            assert isinstance(account, str) and isinstance(modelCode, str)
             for i in range(rows):
                 w.accountUpdateMulti(
                     reqId, account, modelCode, f"Tag{i}", str(i), "USD"
@@ -679,10 +697,11 @@ class SimulatedTws:
 
     # -- server side: historical data ----------------------------------------
 
-    def barUpdate(self, ask: Ask, bar: ibi.BarData) -> None:
-        """Send a bar update for a keepUpToDate subscription."""
+    def barUpdate(self, ask: Ask, date: str, bar: ibi.BarData) -> None:
+        """Send a bar update, dated by the wire string ``date``, for a
+        keepUpToDate subscription."""
         assert ask.kind == "reqHistoricalData" and ask.reqId is not None
-        self.wrapper.historicalDataUpdate(ask.reqId, bar)
+        self.wrapper.historicalDataUpdate(ask.reqId, date, bar)
 
     def historicalTicks(
         self, ask: Ask, ticks: list[ibi.HistoricalTick], done: bool
@@ -731,7 +750,9 @@ class SimulatedTws:
     def accountUpdatesEnd(self, ask: Ask) -> None:
         """End the first download of an account updates subscription."""
         assert ask.kind == "reqAccountUpdates"
-        self.wrapper.accountDownloadEnd(ask.args[1])
+        account = ask.args[1]
+        assert isinstance(account, str)
+        self.wrapper.accountDownloadEnd(account)
         ask.answered = True
         self.run()
 
@@ -739,6 +760,7 @@ class SimulatedTws:
         """Send an account value for a model-level subscription."""
         assert ask.kind == "reqAccountUpdatesMulti" and ask.reqId is not None
         account, modelCode = ask.args[1], ask.args[2]
+        assert isinstance(account, str) and isinstance(modelCode, str)
         self.wrapper.accountUpdateMulti(
             ask.reqId, account, modelCode, tag, value, currency
         )
